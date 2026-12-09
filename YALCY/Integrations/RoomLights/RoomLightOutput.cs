@@ -37,7 +37,7 @@ public sealed class RoomLightOutput
             if (_kind == RoomLightKind.Govee && ConnectionFactory == null) _govee = new();
             _stop = new();
             var token = _stop.Token;
-            LightingOutput.CommandReceived += OnCue;
+            LightingOutput.AttachOutput(OnCue);
             _worker = Task.WhenAll(snapshot.Devices.Select(device => Task.Run(() => RunDeviceAsync(device, snapshot, token))));
         }
         finally { _lifecycle.Release(); }

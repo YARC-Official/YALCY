@@ -51,6 +51,7 @@ public partial class UdpIntake : ReactiveObject
     {
         private T _value;
         private bool _receivedValue;
+        private int _uiNotificationPending;
         private bool _isHighlighted;
         private readonly Func<T, string> _descriptionFunc;
         private readonly Action<T>? _onValueChangedAction;
@@ -91,14 +92,32 @@ public partial class UdpIntake : ReactiveObject
                 _value = value;
                 ValueDescription = _descriptionFunc(value);
                 _onValueChangedAction?.Invoke(value);
-                OnPropertyChanged(nameof(Value));
-                OnPropertyChanged(nameof(ValueDescription));
+                NotifyValueChanged();
             }
         }
 
         object IDatapacketMember.Value => Value;
 
         public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void NotifyValueChanged()
+        {
+            if (PropertyChanged == null) return;
+            if (Application.Current?.ApplicationLifetime == null || Dispatcher.UIThread.CheckAccess())
+            {
+                OnPropertyChanged(nameof(Value));
+                OnPropertyChanged(nameof(ValueDescription));
+                return;
+            }
+            if (Interlocked.Exchange(ref _uiNotificationPending, 1) != 0) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                // Release the flag first: any subsequent update schedules the next notification.
+                Interlocked.Exchange(ref _uiNotificationPending, 0);
+                OnPropertyChanged(nameof(Value));
+                OnPropertyChanged(nameof(ValueDescription));
+            }, DispatcherPriority.Background);
+        }
 
         protected void OnPropertyChanged(string propertyName)
         {

@@ -1,5 +1,6 @@
 using YALCY.Lighting;
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
@@ -83,7 +84,9 @@ public partial class YargTabView : UserControl
         var hz = (metrics.ValidPackets - _previousPacketCount) * 1000.0 / Math.Max(1, now - _previousSample);
         _previousSample = now;
         _previousPacketCount = metrics.ValidPackets;
-        PerformanceSummary.Text = $"UDP {hz:F1} Hz | {metrics.ValidPackets:N0} valid / {metrics.InvalidPackets:N0} invalid | packet work {metrics.MeanPacketProcessingMs:F2} ms avg | dispatch {metrics.MeanCommandDispatchMs:F2} ms avg | Stage Kit queue {metrics.StageKitPending} | heap {metrics.ManagedHeapBytes / 1048576.0:F1} MiB";
+        PerformanceSummary.Text = $"UDP {hz:F1} Hz | {metrics.ValidPackets:N0} valid / {metrics.InvalidPackets:N0} invalid | packet work {metrics.MeanPacketProcessingMs:F2} ms avg | dispatch {metrics.MeanCommandDispatchMs:F2} ms avg | Stage Kit queue {metrics.StageKitPending} | heap {metrics.ManagedHeapBytes / 1048576.0:F1} MiB | scheduler {metrics.Scheduler.Pending} pending, {metrics.Scheduler.MeanLateMs:F1}/{metrics.Scheduler.MaxLateMs:F1} ms avg/max late";
+        OutputWorkerSummary.Text = string.Join("\n", metrics.Outputs.Where(output => output.Active || output.Handled > 0).Select(output =>
+            $"{output.Name}: {(output.Active ? "active" : "off")} | queue {output.Pending}/{output.PeakPending} peak | wait {output.MeanQueueMs:F1}/{output.MaxQueueMs:F1} ms avg/max | handler {output.MeanHandlerMs:F1} ms avg | skipped {output.Coalesced + output.Dropped:N0} | exceptions {output.HandlerErrors:N0}"));
     }
 
     private void OnStartCaptureClicked(object? sender, RoutedEventArgs e)

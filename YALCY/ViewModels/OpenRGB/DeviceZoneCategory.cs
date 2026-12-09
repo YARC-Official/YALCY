@@ -70,7 +70,17 @@ public class DeviceZoneCategory : ReactiveObject
 
     public ICommand SelectBlendModeCommand { get; }
 
-    private void RemoveFromCategoryList(int category)
+    internal void RestoreCategory(int category)
+    {
+        if (_category == category) return;
+        RemoveFromCategoryList(_category, turnOff: false);
+        _category = category;
+        UpdateDeviceCategoryList(_category);
+        this.RaisePropertyChanged(nameof(Category));
+        this.RaisePropertyChanged(nameof(IsLightPodOrHybrid));
+    }
+
+    private void RemoveFromCategoryList(int category, bool turnOff = true)
     {
         if (_viewModel == null) return;
 
@@ -108,6 +118,7 @@ public class DeviceZoneCategory : ReactiveObject
             }
         }
 
+        if (!turnOff) return;
         Task.Run(() =>
         {
             try

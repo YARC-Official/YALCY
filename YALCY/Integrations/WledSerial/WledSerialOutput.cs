@@ -56,7 +56,7 @@ public sealed class WledSerialOutput
             WledSerialOptions snapshot;
             try { snapshot = options.Snapshot(); }
             catch (Exception ex) { Report(ex.Message, IntegrationStatus.Error); return; }
-            LightingOutput.CommandReceived += OnCue;
+            LightingOutput.AttachOutput(OnCue);
             _cancellation = new CancellationTokenSource();
             var token = _cancellation.Token;
             _worker = Task.Run(() => RunAsync(snapshot, token));

@@ -162,7 +162,7 @@ namespace Dmx.Net.Controllers
                 Thread.Sleep(1);
 
                 var buffer = new byte[writeBuffer.Length + 1];
-                Buffer.BlockCopy(writeBuffer, 0, buffer, 1, writeBuffer.Length);
+                lock (_writeBufferLock) Buffer.BlockCopy(writeBuffer, 0, buffer, 1, writeBuffer.Length);
 
                 _serialPort.Write(buffer, 0, buffer.Length);
 #else
@@ -173,9 +173,9 @@ namespace Dmx.Net.Controllers
 
                 uint bytesWritten = 0;
                 var buffer = new byte[writeBuffer.Length + 1];
-                Buffer.BlockCopy(writeBuffer, 0, buffer, 1, writeBuffer.Length);
+                lock (_writeBufferLock) Buffer.BlockCopy(writeBuffer, 0, buffer, 1, writeBuffer.Length);
 
-                _status = FT_Write(_handle, buffer, (uint)writeBuffer.Length, ref bytesWritten);
+                _status = FT_Write(_handle, buffer, (uint)buffer.Length, ref bytesWritten);
 
                 if (_status != Status.Ok)
                 {

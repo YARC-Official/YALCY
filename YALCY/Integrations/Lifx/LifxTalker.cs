@@ -52,6 +52,7 @@ public sealed partial class LifxTalker : IDisposable
     private volatile bool _isEnabled;
     private bool _isSubscribedToStageKit;
     private bool _discoveryCompleted;
+    private OutputCommandWorker? _cueWorker;
     private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "LIFX", $"LIFX manual strobe error: {ex.Message}"));
 
     public async Task EnableLifxLan(bool isEnabled, MainWindowViewModel? viewModel = null)
@@ -97,6 +98,7 @@ public sealed partial class LifxTalker : IDisposable
         }
 
         _isEnabled = false;
+        UnsubscribeFromStageKit();
         _rediscoveryCancellation?.Cancel();
         _discoveryCancellation?.Cancel();
         if (_mainViewModel != null) _mainViewModel.UdpIntake.PacketProcessed -= OnSongPacket;
@@ -112,8 +114,6 @@ public sealed partial class LifxTalker : IDisposable
         {
             RestoreColors(_devices);
         }
-
-        UnsubscribeFromStageKit();
 
         lock (_socketLock)
         {
@@ -163,10 +163,13 @@ public sealed partial class LifxTalker : IDisposable
                     AppLog.Write(LogLevel.Information, "LIFX", $"{device.Label}, zone {zone.ZoneIndex + 1}: {zone.AssignedStageLight}.");
             }
 
+            bool newlyReachable;
             lock (_deviceLock)
             {
+                newlyReachable = devices.Any(device => device.HasState && !_devices.Any(old => old.HasState && old.Serial == device.Serial && old.Address.Equals(device.Address)));
                 _devices = devices;
             }
+            if (newlyReachable && _isEnabled && !Options.WholeLightMode) _cueWorker?.ReplayColors();
 
             _wholeLightOutput?.RetainDevices(devices.Where(IsIncluded).Select(d => d.Serial));
             UpdateViewModelDevices(devices);
@@ -294,7 +297,7 @@ public sealed partial class LifxTalker : IDisposable
             return;
         }
 
-        LightingOutput.CommandReceived += OnStageKitEvent;
+        (_cueWorker ??= new OutputCommandWorker("LIFX", OnStageKitEvent)).Start();
         _isSubscribedToStageKit = true;
     }
 
@@ -305,7 +308,7 @@ public sealed partial class LifxTalker : IDisposable
             return;
         }
 
-        LightingOutput.CommandReceived -= OnStageKitEvent;
+        _cueWorker?.StopAsync().GetAwaiter().GetResult();
         _isSubscribedToStageKit = false;
     }
 

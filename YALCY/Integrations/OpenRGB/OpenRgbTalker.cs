@@ -66,8 +66,121 @@ public class OpenRgbTalker
     // Non-blocking coalesced flush queue for LightPod LED updates
     private readonly object _lightPodSendLock = new();
     private bool _isLightPodSendPending = false;
+    private long _flushRevision;
+    private long _transportGeneration;
+    private readonly object _transportGate = new();
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
+    private readonly ConnectionRecovery _recovery = new();
+    private volatile bool _wantConnection;
+    private volatile bool _healthy;
+    private volatile Device[] _activeDevices = Array.Empty<Device>();
+    private string? _mappingEndpoint;
+    private readonly Dictionary<string, DeviceMapping> _savedMappings = new();
+    private sealed record ZoneMapping(string Name, uint Count, int Category, int Blend, int[] Areas);
+    private sealed record DeviceMapping(int Category, ZoneMapping[] Zones);
+
+    private static string DeviceKey(Device device)
+    {
+        // Use serial/location when the installed SDK exposes them, and never match ambiguous duplicates.
+        string Property(string name) => device.GetType().GetProperty(name)?.GetValue(device)?.ToString() ?? "";
+        return string.Join("|", device.Name, Property("Serial"), Property("Location"), device.Leds.Length,
+            string.Join(";", device.Zones.Select(z => $"{z.Name}:{z.LedCount}")));
+    }
+
+    private void RememberMappings(MainWindowViewModel vm)
+    {
+        foreach (var group in vm.DevicesWithZones.GroupBy(x => DeviceKey(x.Device)))
+        {
+            if (group.Count() != 1) { _savedMappings.Remove(group.Key); continue; }
+            var item = group.Single();
+            var category = vm.DeviceCategories.FirstOrDefault(x => ReferenceEquals(x.Device, item.Device))?.Category ?? 0;
+            _savedMappings[group.Key] = new DeviceMapping(category, item.Zones.Select(z =>
+            {
+                int[] areas;
+                lock (Lock) areas = CustomLedMappings.TryGetValue($"{item.Device.Index}_{z.ZoneIndex}", out var map) ? map.ToArray() : Array.Empty<int>();
+                return new ZoneMapping(z.Zone.Name, (uint)z.Zone.LedCount, z.Category, z.BlendMode, areas);
+            }).ToArray());
+        }
+    }
+
+    private void RestoreMapping(DeviceWithZones item, DeviceCategory category, Device[] devices)
+    {
+        var key = DeviceKey(item.Device);
+        if (devices.Count(d => DeviceKey(d) == key) != 1 || !_savedMappings.TryGetValue(key, out var saved)) return;
+        category.RestoreCategory(saved.Category);
+        for (var i = 0; i < item.Zones.Count && i < saved.Zones.Length; i++)
+        {
+            var zone = item.Zones[i]; var state = saved.Zones[i];
+            if (zone.Zone.Name != state.Name || zone.Zone.LedCount != state.Count) continue;
+            zone.RestoreCategory(state.Category);
+            zone.BlendMode = state.Blend;
+            if (state.Areas.Length == 0) continue;
+            var cells = zone.IsMatrixLayout ? zone.MatrixRows.SelectMany(r => r.Cells) : zone.LinearCells.AsEnumerable();
+            foreach (var cell in cells)
+            {
+                if (cell.LedIndex < 0 || cell.LedIndex >= state.Areas.Length) continue;
+                var callback = cell.OnCellChanged;
+                cell.OnCellChanged = null;
+                cell.AreaIndex = state.Areas[cell.LedIndex];
+                cell.OnCellChanged = callback;
+            }
+            zone.SaveCustomLedMapping();
+        }
+    }
+
+    private static async Task OnUiAsync(Action action)
+    {
+        if (Avalonia.Application.Current?.ApplicationLifetime == null || Dispatcher.UIThread.CheckAccess()) action();
+        else await Dispatcher.UIThread.InvokeAsync(action);
+    }
+
+    private void SendColors(Device device, Color[] colors)
+    {
+        lock (_transportGate)
+        {
+            if (client == null || !_healthy || !_activeDevices.Any(d => ReferenceEquals(d, device))) return;
+            // Applies to effects, delayed identification and ordinary color frames alike.
+            if (LightingOutput.IsOutputSuppressed) colors = new Color[colors.Length];
+            try { client.UpdateLeds(device.Index, colors); }
+            catch (Exception ex)
+            {
+                _healthy = false;
+                StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Error, "OpenRGB output failed; retrying connection.");
+                AppLog.Write(LogLevel.Warning, "OpenRGB", $"SDK send failed: {ex.Message}");
+            }
+        }
+    }
+
+    private void CloseClient(bool sendBlack)
+    {
+        Device[] mapped;
+        lock (Lock) mapped = LightPodList.Concat(StrobeList).Concat(FoggerList)
+            .Concat(LightPodZones.Values.Select(z => z.Device)).Concat(StrobeZones.Values.Select(z => z.Device))
+            .Concat(FoggerZones.Values.Select(z => z.Device)).Distinct().ToArray();
+        lock (_transportGate)
+        {
+            _healthy = false;
+            Interlocked.Increment(ref _transportGeneration);
+            if (client != null)
+            {
+                client.DeviceListUpdated -= OnDeviceListUpdate;
+                if (sendBlack)
+                    foreach (var device in mapped.Where(d => _activeDevices.Any(active => ReferenceEquals(d, active))))
+                    {
+                        try { client.UpdateLeds(device.Index, new Color[device.Leds.Length]); }
+                        catch (Exception ex) { AppLog.Write(LogLevel.Warning, "OpenRGB", $"Final blackout failed: {ex.Message}"); break; }
+                    }
+                try { client.Dispose(); }
+                catch (Exception ex) { AppLog.Write(LogLevel.Warning, "OpenRGB", $"Close failed: {ex.Message}"); }
+                client = null;
+            }
+            _activeDevices = Array.Empty<Device>();
+        }
+    }
+
 
     // Manual strobe flasher and fogger breathing cancellation tokens
+    private OutputCommandWorker? _cueWorker;
     private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "OpenRGB", $"OpenRGB manual strobe error: {ex.Message}"));
     private CancellationTokenSource _fogCts = new();
     private Task _fogTask = Task.CompletedTask;
@@ -106,7 +219,10 @@ public class OpenRgbTalker
 
     #region Connection Management
 
-    public async Task ConnectToOpenRgbServerAsync(string serverIp, ushort serverPort, MainWindowViewModel? viewModel = null)
+    public Task ConnectToOpenRgbServerAsync(string serverIp, ushort serverPort, MainWindowViewModel? viewModel = null)
+        => EnableOpenRgbTalker(true, serverIp, serverPort, viewModel);
+
+    private async Task ConnectCoreAsync(string serverIp, ushort serverPort, MainWindowViewModel? viewModel = null)
     {
         if (viewModel != null)
         {
@@ -133,40 +249,66 @@ public class OpenRgbTalker
 
         try
         {
+            if (_cueWorker != null) await _cueWorker.StopAsync();
+            _manualStrobeFlasher.Stop();
+            StopBreathingEffect();
+            await _fogTask;
+            _isStrobeActive = false;
+            await OnUiAsync(() =>
+            {
+                var endpoint = $"{serverIp}:{serverPort}";
+                if (_mappingEndpoint == endpoint) RememberMappings(mainViewModel);
+                else { _savedMappings.Clear(); _mappingEndpoint = endpoint; }
+            });
+            CloseClient(sendBlack: _healthy);
+            OpenRgbDeviceInserted -= MainWindowViewModel.OnOpenRgbDeviceInserted;
+            OpenRgbDeviceRemoved -= MainWindowViewModel.OnOpenRgbDeviceRemoved;
             ClearAllCollections();
 
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await OnUiAsync(() =>
             {
                 MainWindowViewModel.ClearOpenRgbVisualList();
                 mainViewModel.DeviceCategories.Clear();
                 mainViewModel.ClearDevicesWithZones();
             });
 
-            client = new OpenRgbClient(serverIp, serverPort, ClientName, AutoConnect, TimeoutMs, ProtocolVersionNumber);
-            client.Connect();
-
+            var connectedClient = new OpenRgbClient(serverIp, serverPort, ClientName, AutoConnect, TimeoutMs, ProtocolVersionNumber);
+            client = connectedClient;
+            var devices = await Task.Run(() =>
+            {
+                connectedClient.Connect();
+                return connectedClient.GetAllControllerData().ToArray();
+            });
+            lock (_transportGate)
+            {
+                _activeDevices = devices;
+                _healthy = true;
+            }
             mainViewModel.OpenRgbStatus = "OpenRGB status: Connected to OpenRGB";
-            var devices = client.GetAllControllerData();
-
-            client.DeviceListUpdated += OnDeviceListUpdate;
+            connectedClient.DeviceListUpdated += OnDeviceListUpdate;
             OpenRgbDeviceInserted += MainWindowViewModel.OnOpenRgbDeviceInserted;
             OpenRgbDeviceRemoved += MainWindowViewModel.OnOpenRgbDeviceRemoved;
 
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await OnUiAsync(() =>
             {
                 foreach (var device in devices)
                 {
                     OpenRgbDeviceInserted?.Invoke(device);
-                    mainViewModel.DeviceCategories.Add(new DeviceCategory(device, 0, mainViewModel));
-                    mainViewModel.DevicesWithZones.Add(new DeviceWithZones(device, mainViewModel));
+                    var category = new DeviceCategory(device, 0, mainViewModel);
+                    var item = new DeviceWithZones(device, mainViewModel);
+                    mainViewModel.DeviceCategories.Add(category);
+                    mainViewModel.DevicesWithZones.Add(item);
+                    RestoreMapping(item, category, devices);
                 }
             });
 
-            LightingOutput.CommandReceived += OnStageKitEvent;
+            (_cueWorker ??= new OutputCommandWorker("OpenRGB", OnStageKitEvent)).Start();
             StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Connected);
         }
         catch (Exception ex)
         {
+            if (_cueWorker != null) await _cueWorker.StopAsync();
+            CloseClient(sendBlack: false);
             mainViewModel.OpenRgbStatus = $"OpenRGB status: {ex.Message}";
             StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Error,
                 $"Could not connect to or initialize OpenRGB at {serverIp}:{serverPort}: {ex.GetType().Name}: {ex.Message} Check that OpenRGB's SDK server is running and the address/port are correct.");
@@ -175,72 +317,52 @@ public class OpenRgbTalker
 
     public async Task EnableOpenRgbTalker(bool isEnabled, string serverIP, ushort serverPort, MainWindowViewModel? viewModel = null)
     {
-        if (viewModel != null)
+        _wantConnection = isEnabled;
+        _recovery.Stop();
+        await _connectionGate.WaitAsync();
+        try
         {
-            _mainViewModel = viewModel;
-        }
-
-        if (isEnabled)
-        {
-            StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Connecting);
-            await ConnectToOpenRgbServerAsync(serverIP, serverPort, _mainViewModel);
-        }
-        else
-        {
-            StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Off);
-            LightingOutput.CommandReceived -= OnStageKitEvent;
-            _manualStrobeFlasher.Stop(SetStrobeFlashStateAsync);
-
-            StopBreathingEffect();
-
-            try
+            if (_wantConnection != isEnabled) return;
+            if (viewModel != null) _mainViewModel = viewModel;
+            if (isEnabled)
             {
-                if (_fogTask != null && !_fogTask.IsCompleted)
-                {
-                    await _fogTask;
-                }
+                StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Connecting);
+                await ConnectCoreAsync(serverIP, serverPort, _mainViewModel);
+                if (_wantConnection)
+                    _recovery.Start("OpenRGB", () => _healthy, async token =>
+                    {
+                        await _connectionGate.WaitAsync(token);
+                        try
+                        {
+                            if (token.IsCancellationRequested || !_wantConnection || _healthy) return;
+                            var vm = _mainViewModel;
+                            if (vm == null) return;
+                            await ConnectCoreAsync(vm.OpenRgbServerIp ?? serverIP, vm.OpenRgbServerPort, vm);
+                        }
+                        finally { _connectionGate.Release(); }
+                    });
             }
-            catch (Exception ex)
+            else
             {
-                if (_mainViewModel != null)
-                {
-                    _mainViewModel.OpenRgbStatus = $"Task error: {ex.Message}";
-                }
-            }
-            finally
-            {
-                client?.Dispose();
-                client = null;
+                if (_cueWorker != null) await _cueWorker.StopAsync();
+                _manualStrobeFlasher.Stop();
+                StopBreathingEffect();
+                await _fogTask;
+                _isStrobeActive = false;
+                CloseClient(sendBlack: true);
+                OpenRgbDeviceInserted -= MainWindowViewModel.OnOpenRgbDeviceInserted;
+                OpenRgbDeviceRemoved -= MainWindowViewModel.OnOpenRgbDeviceRemoved;
+                StatusFooter.UpdateStatus("OpenRGB", IntegrationStatus.Off);
             }
         }
+        finally { _connectionGate.Release(); }
     }
 
     private void OnDeviceListUpdate(object? sender, EventArgs e)
     {
-        if (client == null) return;
-        var devices = client.GetAllControllerData();
-
-        ClearAllCollections();
-
-        Dispatcher.UIThread.InvokeAsync(() =>
-        {
-            MainWindowViewModel.ClearOpenRgbVisualList();
-            if (_mainViewModel != null)
-            {
-                _mainViewModel.DeviceCategories.Clear();
-                _mainViewModel.ClearDevicesWithZones();
-            }
-
-            foreach (var dev in devices)
-            {
-                OpenRgbDeviceInserted?.Invoke(dev);
-                if (_mainViewModel != null)
-                {
-                    _mainViewModel.DeviceCategories.Add(new DeviceCategory(dev, 0, _mainViewModel));
-                    _mainViewModel.DevicesWithZones.Add(new DeviceWithZones(dev, _mainViewModel));
-                }
-            }
-        });
+        // Never query controller data from the SDK's own receive callback.
+        // The supervisor rebuilds the device list and remaps unique devices off that callback.
+        if (_wantConnection) _healthy = false;
     }
 
     private void ClearAllCollections()
@@ -257,9 +379,15 @@ public class OpenRgbTalker
             StrobeZones.Clear();
             FoggerZones.Clear();
             LightPodZoneStates.Clear();
+            LightPodZoneRawStates.Clear();
+            ZoneBlendModes.Clear();
+            CustomLedMappings.Clear();
+            _identifyingDevices.Clear();
+            _identifyingZones.Clear();
             LightPodStrobeDevices.Clear();
             LightPodStrobeZones.Clear();
             _deviceColorBuffers.Clear();
+            _stageKitBlueParam = _stageKitRedParam = _stageKitGreenParam = _stageKitYellowParam = 0;
         }
     }
 
@@ -292,7 +420,7 @@ public class OpenRgbTalker
 
     public void UpdateZoneLedsSafely(Device device, int zoneIndex, Span<Color> zoneColors)
     {
-        if (client == null || device == null) return;
+        if (client == null || device == null || !_activeDevices.Any(d => ReferenceEquals(d, device))) return;
         try
         {
             int start = GetZoneStartLedIndex(device, zoneIndex);
@@ -308,7 +436,7 @@ public class OpenRgbTalker
                 fullDeviceColors = buffer.ToArray();
             }
 
-            client.UpdateLeds(device.Index, fullDeviceColors);
+            SendColors(device, fullDeviceColors);
         }
         catch (Exception ex)
         {
@@ -332,7 +460,7 @@ public class OpenRgbTalker
     {
         try
         {
-            if (client == null) return;
+            if (client == null || !_activeDevices.Any(d => ReferenceEquals(d, device))) return;
             var color = turnOn ? new Color(255, 255, 255) : new Color(0, 0, 0);
             var colors = Enumerable.Repeat(color, device.Leds.Length).ToArray();
 
@@ -342,7 +470,7 @@ public class OpenRgbTalker
                 Array.Copy(colors, buffer, buffer.Length);
             }
 
-            client.UpdateLeds(device.Index, colors);
+            SendColors(device, colors);
         }
         catch (Exception ex)
         {
@@ -420,6 +548,14 @@ public class OpenRgbTalker
                     break;
 
                 case LightingCommand.DisableAll:
+                    if (LightingOutput.IsOutputSuppressed)
+                    {
+                        Device[] assigned;
+                        lock (Lock) assigned = LightPodList.Concat(StrobeList).Concat(FoggerList)
+                            .Concat(LightPodZones.Values.Select(z => z.Device)).Concat(StrobeZones.Values.Select(z => z.Device))
+                            .Concat(FoggerZones.Values.Select(z => z.Device)).Distinct().ToArray();
+                        foreach (var device in assigned) SendColors(device, new Color[device.Leds.Length]);
+                    }
                     StopStrobeEffect();
                     StopBreathingEffect();
                     SetDeviceBrightness(0);
@@ -468,6 +604,7 @@ public class OpenRgbTalker
 
     private Task SetStrobeFlashStateAsync(bool isOn, CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested) return Task.CompletedTask;
         if (LightingOutput.IsOutputSuppressed)
         {
             isOn = false;
@@ -502,7 +639,7 @@ public class OpenRgbTalker
                         var c = lpColors[i];
                         blended[i] = (c.R != 0 || c.G != 0 || c.B != 0) ? c : (isOn ? new Color(255, 255, 255) : new Color(0, 0, 0));
                     }
-                    client?.UpdateLeds(device.Index, blended);
+                    SendColors(device, blended);
                 }
             }
             else
@@ -555,14 +692,14 @@ public class OpenRgbTalker
             {
                 while (!token.IsCancellationRequested)
                 {
-                    for (int brightness = 0; brightness <= 255; brightness += 5)
+                    for (int brightness = 0; brightness <= 255 && !token.IsCancellationRequested; brightness += 5)
                     {
                         SetDeviceBrightness((byte)brightness);
                         SetZoneBrightness((byte)brightness);
                         await Task.Delay(30, token);
                     }
 
-                    for (int brightness = 255; brightness >= 0; brightness -= 5)
+                    for (int brightness = 255; brightness >= 0 && !token.IsCancellationRequested; brightness -= 5)
                     {
                         SetDeviceBrightness((byte)brightness);
                         SetZoneBrightness((byte)brightness);
@@ -613,7 +750,7 @@ public class OpenRgbTalker
                     Array.Copy(colors, buffer, buffer.Length);
                 }
 
-                client?.UpdateLeds(device.Index, colors);
+                SendColors(device, colors);
             }
             catch (Exception ex)
             {
@@ -897,17 +1034,18 @@ public class OpenRgbTalker
     {
         lock (_lightPodSendLock)
         {
+            _flushRevision++;
             if (_isLightPodSendPending) return;
             _isLightPodSendPending = true;
         }
 
         Task.Run(async () =>
         {
+            long sentRevision = -1;
             try
             {
-                // Coalesce multi-color byte updates in the same frame (15ms window ~60 FPS)
-                await Task.Delay(15);
-
+                await Task.Delay(OutputRefreshRates.OpenRgbIntervalMs);
+                lock (_lightPodSendLock) sentRevision = _flushRevision;
                 Device[] lightPodDevices;
                 KeyValuePair<string, ZoneInfo>[] lightPodZones;
                 lock (Lock)
@@ -939,7 +1077,7 @@ public class OpenRgbTalker
                             colors = blended;
                         }
 
-                        client?.UpdateLeds(device.Index, colors);
+                        SendColors(device, colors);
                     }
                     catch (Exception ex)
                     {
@@ -986,6 +1124,8 @@ public class OpenRgbTalker
                 lock (_lightPodSendLock)
                 {
                     _isLightPodSendPending = false;
+                    // A cue arriving during the flush needs one more frame even if no new cue follows.
+                    if (sentRevision != _flushRevision) TriggerLightPodFlush();
                 }
             }
         });
@@ -997,7 +1137,8 @@ public class OpenRgbTalker
 
     public void IdentifyDevice(Device device)
     {
-        if (client == null) return;
+        if (client == null || LightingOutput.IsOutputSuppressed || !_activeDevices.Any(d => ReferenceEquals(d, device))) return;
+        var generation = Interlocked.Read(ref _transportGeneration);
         lock (Lock)
         {
             if (_identifyingDevices.Contains(device.Index)) return;
@@ -1011,11 +1152,11 @@ public class OpenRgbTalker
                 var whiteColors = Enumerable.Repeat(new Color(255, 255, 255), device.Leds.Length).ToArray();
                 var blackColors = Enumerable.Repeat(new Color(0, 0, 0), device.Leds.Length).ToArray();
 
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < 4 && generation == Interlocked.Read(ref _transportGeneration) && !LightingOutput.IsOutputSuppressed; i++)
                 {
-                    client?.UpdateLeds(device.Index, whiteColors);
+                    SendColors(device, whiteColors);
                     await Task.Delay(180);
-                    client?.UpdateLeds(device.Index, blackColors);
+                    SendColors(device, blackColors);
                     await Task.Delay(180);
                 }
             }
@@ -1027,7 +1168,7 @@ public class OpenRgbTalker
             {
                 lock (Lock)
                 {
-                    _identifyingDevices.Remove(device.Index);
+                    if (generation == Interlocked.Read(ref _transportGeneration)) _identifyingDevices.Remove(device.Index);
                 }
             }
         });
@@ -1035,7 +1176,8 @@ public class OpenRgbTalker
 
     public void IdentifyZone(Device device, int zoneIndex, Zone zone)
     {
-        if (client == null) return;
+        if (client == null || LightingOutput.IsOutputSuppressed || !_activeDevices.Any(d => ReferenceEquals(d, device))) return;
+        var generation = Interlocked.Read(ref _transportGeneration);
         var key = $"{device.Index}_{zoneIndex}";
         lock (Lock)
         {
@@ -1050,7 +1192,7 @@ public class OpenRgbTalker
                 var whiteColors = Enumerable.Repeat(new Color(255, 255, 255), (int)zone.LedCount).ToArray();
                 var blackColors = Enumerable.Repeat(new Color(0, 0, 0), (int)zone.LedCount).ToArray();
 
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < 4 && generation == Interlocked.Read(ref _transportGeneration) && !LightingOutput.IsOutputSuppressed; i++)
                 {
                     UpdateZoneLedsSafely(device, zoneIndex, whiteColors);
                     await Task.Delay(180);
@@ -1066,7 +1208,7 @@ public class OpenRgbTalker
             {
                 lock (Lock)
                 {
-                    _identifyingZones.Remove(key);
+                    if (generation == Interlocked.Read(ref _transportGeneration)) _identifyingZones.Remove(key);
                 }
             }
         });

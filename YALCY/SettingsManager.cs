@@ -38,6 +38,10 @@ public class SettingsContainer
     public ushort UdpListenPort { get; set; }
     public int? FogDurationPercent { get; set; }
     public int? YargPacketTimeoutSeconds { get; set; }
+    public int? NetworkDmxFps { get; set; }
+    public int? SerialDmxFps { get; set; }
+    public int? HueFps { get; set; }
+    public int? OpenRgbFps { get; set; }
     public ushort OpenRgbServerPort { get; set; }
     public string? OpenRgbServerIp { get; set; }
     public string? SacnAdapterIp { get; set; }
@@ -274,6 +278,10 @@ internal static class SettingsManager
         settings.UdpListenPort = mainViewModel.UdpListenPort;
         settings.FogDurationPercent = mainViewModel.FogDurationPercent;
         settings.YargPacketTimeoutSeconds = mainViewModel.YargPacketTimeoutSeconds;
+        settings.NetworkDmxFps = mainViewModel.NetworkDmxFps;
+        settings.SerialDmxFps = mainViewModel.SerialDmxFps;
+        settings.HueFps = mainViewModel.HueFps;
+        settings.OpenRgbFps = mainViewModel.OpenRgbFps;
         settings.LifxZoneAssignments = new List<LifxZoneAssignmentSetting>(mainViewModel.GetLifxZoneAssignments());
         settings.HomeAssistantAssignments =
             new List<HomeAssistantAssignmentSetting>(mainViewModel.GetHomeAssistantAssignments());
@@ -561,6 +569,10 @@ internal static class SettingsManager
 
         UdpListenPort = container.UdpListenPort == 0 ? DefaultUdpListenPort : container.UdpListenPort;
         FogDurationPercent = Math.Clamp(container.FogDurationPercent ?? 100, 0, 100);
+        Integrations.OutputRefreshRates.NetworkDmx = container.NetworkDmxFps ?? 44;
+        Integrations.OutputRefreshRates.SerialDmx = container.SerialDmxFps ?? 44;
+        Integrations.OutputRefreshRates.Hue = container.HueFps ?? 20;
+        Integrations.OutputRefreshRates.OpenRgb = container.OpenRgbFps ?? 60;
         YargPacketTimeoutSeconds = Math.Clamp(
             container.YargPacketTimeoutSeconds ?? DefaultYargPacketTimeoutSeconds,
             1,
@@ -653,6 +665,10 @@ internal static class SettingsManager
 
         UdpListenPort = DefaultUdpListenPort;
         FogDurationPercent = 100;
+        Integrations.OutputRefreshRates.NetworkDmx = 44;
+        Integrations.OutputRefreshRates.SerialDmx = 44;
+        Integrations.OutputRefreshRates.Hue = 20;
+        Integrations.OutputRefreshRates.OpenRgb = 60;
         YargPacketTimeoutSeconds = DefaultYargPacketTimeoutSeconds;
         LifxZoneAssignments = Array.Empty<LifxZoneAssignmentSetting>();
         HomeAssistantAssignments = Array.Empty<HomeAssistantAssignmentSetting>();

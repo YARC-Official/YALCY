@@ -200,12 +200,36 @@
                             </StackPanel>
                         </Border>
                     </UniformGrid>
+                    <Expander Header="Output refresh rates" IsExpanded="False">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="DMX and Hue changes take effect after reconnect. OpenRGB changes apply to the next color frame." TextWrapping="Wrap" FontSize="11"/>
+                            <WrapPanel Orientation="Horizontal">
+                                <StackPanel Width="125" Margin="0,0,8,6" Spacing="3">
+                                    <TextBlock Text="sACN / Art-Net FPS" FontSize="11"/>
+                                    <NumericUpDown Minimum="10" Maximum="44" Increment="1" FormatString="F0" Value="{Binding NetworkDmxFps, Mode=TwoWay}"/>
+                                </StackPanel>
+                                <StackPanel Width="125" Margin="0,0,8,6" Spacing="3">
+                                    <TextBlock Text="Serial DMX FPS" FontSize="11"/>
+                                    <NumericUpDown Minimum="10" Maximum="44" Increment="1" FormatString="F0" Value="{Binding SerialDmxFps, Mode=TwoWay}"/>
+                                </StackPanel>
+                                <StackPanel Width="125" Margin="0,0,8,6" Spacing="3">
+                                    <TextBlock Text="Hue FPS" FontSize="11"/>
+                                    <NumericUpDown Minimum="10" Maximum="50" Increment="1" FormatString="F0" Value="{Binding HueFps, Mode=TwoWay}"/>
+                                </StackPanel>
+                                <StackPanel Width="125" Margin="0,0,8,6" Spacing="3">
+                                    <TextBlock Text="OpenRGB FPS" FontSize="11"/>
+                                    <NumericUpDown Minimum="10" Maximum="60" Increment="1" FormatString="F0" Value="{Binding OpenRgbFps, Mode=TwoWay}"/>
+                                </StackPanel>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Expander>
                     <WrapPanel Orientation="Horizontal">
                         <Button Content="Record UDP" Click="OnStartCaptureClicked" Margin="0,0,6,4"/>
                         <Button Content="Stop recording" Click="OnStopCaptureClicked" Margin="0,0,6,4"/>
                         <Button Content="Export performance" Click="OnExportPerformanceClicked" Margin="0,0,6,4"/>
                     </WrapPanel>
                     <TextBlock x:Name="PerformanceSummary" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource AppTextSecondary}"/>
+                    <TextBlock x:Name="OutputWorkerSummary" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource AppTextSecondary}"/>
                     <TextBlock x:Name="CaptureSummary" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource AppTextMuted}"/>
                 </StackPanel>
             </Border>

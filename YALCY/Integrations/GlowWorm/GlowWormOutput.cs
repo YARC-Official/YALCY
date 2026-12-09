@@ -39,7 +39,7 @@ public sealed class GlowWormOutput
             catch (Exception ex) { Report(ex.Message, IntegrationStatus.Error); return; }
             _cancellation = new();
             var token = _cancellation.Token;
-            LightingOutput.CommandReceived += OnCue;
+            LightingOutput.AttachOutput(OnCue);
             _worker = Task.Run(() => RunAsync(snapshot, token));
         }
         finally { _lifecycle.Release(); }

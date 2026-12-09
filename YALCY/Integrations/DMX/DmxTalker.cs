@@ -16,8 +16,6 @@ namespace YALCY.Integrations.DMX;
 public class DmxTalker
 {
     // DMX spec says 44 updates per second is the max
-    private const float TargetFps = 44f;
-    private const float TimeBetweenCalls = 1f / TargetFps;
 
     // Each universe supports up to 512 channels
     private const int UniverseSize = 512;
@@ -33,7 +31,12 @@ public class DmxTalker
     private bool _sendFailed;
     private string StatusName => _useArtNet ? "Art-Net" : "DMX";
 
-    public DmxTalker(bool useArtNet = false) => _useArtNet = useArtNet;
+    private readonly OutputCommandWorker _cueWorker;
+    public DmxTalker(bool useArtNet = false)
+    {
+        _useArtNet = useArtNet;
+        _cueWorker = new OutputCommandWorker(StatusName, OnStageKitEvent);
+    }
 
     private readonly byte[] _currentDataPacket = new byte[UniverseSize];
     private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "DMX", $"DMX manual strobe error: {ex.Message}"));
@@ -127,7 +130,14 @@ public class DmxTalker
     private readonly PulseHold _beatLine = new(value => value <= 2, maxPending: 1);
     private readonly PulseHold _keyFrame = new(value => value != 0, maxPending: 4);
 
-    private void OnTimerElapsed(object? sender, ElapsedEventArgs e) => Sender();
+    private int _frameSending;
+    private void OnTimerElapsed(object? sender, ElapsedEventArgs e)
+    {
+        if (Interlocked.Exchange(ref _frameSending, 1) != 0) return;
+        try { Sender(); }
+        catch (Exception ex) { AppLog.Write(LogLevel.Error, StatusName, $"Frame send failed: {ex.Message}"); }
+        finally { Volatile.Write(ref _frameSending, 0); }
+    }
 
     public void EnableDmxTalker(bool isEnabled, MainWindowViewModel? viewModel = null, bool sendBlackoutOnDisable = true)
     {
@@ -188,13 +198,12 @@ public class DmxTalker
                 _udpIntake = _mainViewModel.UdpIntake;
                 _packetProcessedHandler = packet => UpdateDataPacket(packet, _mainViewModel);
                 _udpIntake.PacketProcessed += _packetProcessedHandler;
-                LightingOutput.CommandReceived += OnStageKitEvent;
+                _isStopping = false;
+                _cueWorker.Start();
                 StatusFooter.UpdateStatus(StatusName, IntegrationStatus.Connected);
                 if (_useArtNet) _mainViewModel.ArtNetStatus = "Sending Art-Net. Disable output before changing connection settings.";
 
-                _isStopping = false;
-
-                _timer = new Timer(TimeBetweenCalls * 1000);
+                _timer = new Timer(1000.0 / OutputRefreshRates.NetworkDmx);
                 _timer.AutoReset = true;
                 _timer.Elapsed += OnTimerElapsed;
                 _timer.Start();
@@ -227,10 +236,11 @@ public class DmxTalker
                     _timer = null;
                 }
 
+                // Drain outside the send lock: the worker may be updating channel state.
+                _cueWorker.StopAsync().GetAwaiter().GetResult();
                 lock (_sendLock)
                 {
                     // unsubscribe events, clear packet, final send, dispose
-                    LightingOutput.CommandReceived -= OnStageKitEvent;
 
                     // Unsubscribe safely
                     if (_udpIntake != null && _packetProcessedHandler != null)

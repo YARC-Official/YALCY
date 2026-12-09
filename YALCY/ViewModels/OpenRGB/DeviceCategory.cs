@@ -40,7 +40,16 @@ public class DeviceCategory : ReactiveObject
         UpdateDeviceCategoryList(_category);
     }
 
-    private void RemoveFromCategoryList(int category)
+    internal void RestoreCategory(int category)
+    {
+        if (_category == category) return;
+        RemoveFromCategoryList(_category, turnOff: false);
+        _category = category;
+        UpdateDeviceCategoryList(_category);
+        this.RaisePropertyChanged(nameof(Category));
+    }
+
+    private void RemoveFromCategoryList(int category, bool turnOff = true)
     {
         if (_viewModel == null) return;
 
@@ -74,6 +83,7 @@ public class DeviceCategory : ReactiveObject
             }
         }
 
+        if (!turnOff) return;
         Task.Run(() =>
         {
             try

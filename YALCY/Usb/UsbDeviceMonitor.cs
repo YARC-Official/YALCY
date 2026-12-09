@@ -168,9 +168,12 @@ public class UsbDeviceMonitor
                     HidRetryAfter.Remove(device.DevicePath);
                 }
             }
+            var stageKitAdded = addedHidDevices.Count > 0;
 #if WINDOWS
-            UpdateConnectedXInputStageKits();
+            stageKitAdded |= UpdateConnectedXInputStageKits();
 #endif
+            if (stageKitAdded && !token.IsCancellationRequested && _isRunning)
+                _mainViewModel?.StageKitTalker.ReplayCurrentColors();
 
             if (token.IsCancellationRequested)
             {
@@ -299,7 +302,7 @@ public class UsbDeviceMonitor
     private const int XInputSuccess = 0;
     private const int XInputMaxControllers = 4;
 
-    private void UpdateConnectedXInputStageKits()
+    private bool UpdateConnectedXInputStageKits()
     {
         AppLog.Write(LogLevel.Debug, "StageKit", "Updating connected XInput Stage Kits...");
         var stageKitIndices = new List<int>();
@@ -317,7 +320,9 @@ public class UsbDeviceMonitor
 
         lock (DeviceStateLock)
         {
+            var added = stageKitIndices.Except(_connectedXInputStageKitIndices).Any();
             _connectedXInputStageKitIndices = stageKitIndices;
+            return added;
         }
     }
 

@@ -21,12 +21,10 @@ public class SerialTalker: IDisposable
     //private DmxTimer timer;
     private OpenDmxController controller;
     // DMX spec says 44 updates per second is the max
-    private const float TargetFps = 44f;
-    private const float TimeBetweenCalls = 1f / TargetFps;
-    private static Timer? _timer;
-    private static Timer? _checkerTimer;
+    private Timer? _timer;
     private MainWindowViewModel? _mainViewModel;
-    private static bool SerialEnabled = false;
+    private volatile bool SerialEnabled;
+    private OutputCommandWorker? _cueWorker;
     private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "Serial", $"Serial manual strobe error: {ex.Message}"));
 
     // Beats and keyframes arrive as one-packet pulses, often between frames; these hold each one for long
@@ -52,7 +50,9 @@ public class SerialTalker: IDisposable
         SerialEnabled = isEnabled;
         if (SerialEnabled)
         {
-            LightingOutput.CommandReceived += OnStageKitEvent;
+            _cueWorker?.StopAsync().GetAwaiter().GetResult();
+            _timer?.Stop(); _timer?.Dispose(); _timer = null;
+            controller?.Dispose();
             StatusFooter.UpdateStatus("Serial", IntegrationStatus.Connected);
 
             // This runs again when a serial device is added, so drop any earlier subscription first
@@ -87,9 +87,10 @@ public class SerialTalker: IDisposable
 #endif
                 UsbDeviceMonitor.SerialDeviceAdded -= SerialDeviceAdded;  //disable the watchdog.
 
-                _timer = new Timer(TimeBetweenCalls * 1000);
+                _timer = new Timer(1000.0 / OutputRefreshRates.SerialDmx);
                 _timer.Elapsed += (sender, e) => Sender();
                 _timer.Start();
+                (_cueWorker ??= new OutputCommandWorker("Serial", OnStageKitEvent)).Start();
             }
             catch (Exception e)
             {
@@ -109,7 +110,7 @@ public class SerialTalker: IDisposable
     {
         if (_mainViewModel == null) return;
 
-        if (controller.IsOpen == false)
+        if (!SerialEnabled || controller == null || !controller.IsOpen)
         {
             // Don't try to reopen here - the SerialDeviceAdded watchdog handles reconnection.
             return;
@@ -120,7 +121,7 @@ public class SerialTalker: IDisposable
                 case LightingCommand.BlueLeds:
                     for (int i = 0; i < 8; i++)
                     {
-                        if (_mainViewModel.BlueChannels.Channel != null)
+                        if (_mainViewModel.BlueChannels.Channel != null && i < _mainViewModel.BlueChannels.Channel.Length && _mainViewModel.BlueChannels.Channel[i] is >= 1 and <= 512)
                         {
                             controller.SetChannel(_mainViewModel.BlueChannels.Channel[i], (byte)((parameter & (1 << i)) != 0 ? 255 : 0));
                         }
@@ -131,7 +132,7 @@ public class SerialTalker: IDisposable
                 case LightingCommand.GreenLeds:
                     for (int i = 0; i < 8; i++)
                     {
-                        if (_mainViewModel.GreenChannels.Channel != null)
+                        if (_mainViewModel.GreenChannels.Channel != null && i < _mainViewModel.GreenChannels.Channel.Length && _mainViewModel.GreenChannels.Channel[i] is >= 1 and <= 512)
                         {
                             controller.SetChannel(_mainViewModel.GreenChannels.Channel[i], (byte)((parameter & (1 << i)) != 0 ? 255 : 0));
                         }
@@ -142,7 +143,7 @@ public class SerialTalker: IDisposable
                 case LightingCommand.YellowLeds:
                     for (int i = 0; i < 8; i++)
                     {
-                        if (_mainViewModel.YellowChannels.Channel != null)
+                        if (_mainViewModel.YellowChannels.Channel != null && i < _mainViewModel.YellowChannels.Channel.Length && _mainViewModel.YellowChannels.Channel[i] is >= 1 and <= 512)
                         {
                             controller.SetChannel(_mainViewModel.YellowChannels.Channel[i], (byte)((parameter & (1 << i)) != 0 ? 255 : 0));
                         }
@@ -153,7 +154,7 @@ public class SerialTalker: IDisposable
                 case LightingCommand.RedLeds:
                     for (int i = 0; i < 8; i++)
                     {
-                        if (_mainViewModel.RedChannels.Channel != null)
+                        if (_mainViewModel.RedChannels.Channel != null && i < _mainViewModel.RedChannels.Channel.Length && _mainViewModel.RedChannels.Channel[i] is >= 1 and <= 512)
                         {
                             controller.SetChannel(_mainViewModel.RedChannels.Channel[i], (byte)((parameter & (1 << i)) != 0 ? 255 : 0));
                         }
@@ -237,7 +238,7 @@ public class SerialTalker: IDisposable
         for (int i = 0; i < channels.Length; i++)
         {
             var channel = channels[i];
-            if (channel > 0)
+            if (channel is >= 1 and <= 512)
             {
                 controller.SetChannel(channel, value);
             }
@@ -259,15 +260,21 @@ public class SerialTalker: IDisposable
 
     private static byte StrobeDmxFromBpm(float bpm, int speed)
     {
+        if (!float.IsFinite(bpm) || bpm <= 0) return 0;
         var f = bpm * speed / 60.0;
         if (f <= 0) return 0;
         if (f > 25.0) f = 25.0;
         return (byte)Math.Round((f / 25.0) * 255.0);
     }
 
+    private void SetMappedChannel(int channel, byte value)
+    {
+        if (channel is >= 1 and <= 512) controller.SetChannel(channel, value);
+    }
+
     private void Sender()
     {
-        if (!SerialEnabled || !controller.IsOpen || _mainViewModel == null)
+        if (!SerialEnabled || controller == null || !controller.IsOpen || _mainViewModel == null)
         {
             return;
         }
@@ -279,30 +286,31 @@ public class SerialTalker: IDisposable
             // Don't let pulses from during the blackout fire once it ends
             _beatLine.Clear();
             _keyFrame.Clear();
+            controller.ClearBuffer();
             controller.WriteSafe();
             return;
         }
 
-        controller.SetChannel(_mainViewModel.GuitarNoteChannelSetting.Value, udpIntake.CurrentGuitarNotes.Value);
-        controller.SetChannel(_mainViewModel.BassNoteChannelSetting.Value, udpIntake.CurrentBassNotes.Value);
-        controller.SetChannel(_mainViewModel.DrumNoteChannelSetting.Value, udpIntake.CurrentDrumNotes.Value);
-        controller.SetChannel(_mainViewModel.VocalsNoteChannelSetting.Value, (byte)udpIntake.CurrentVocalNote.Value);
-        controller.SetChannel(_mainViewModel.Harmony0NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony0Note.Value);
-        controller.SetChannel(_mainViewModel.Harmony1NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony1Note.Value);
-        controller.SetChannel(_mainViewModel.Harmony2NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony2Note.Value);
+        SetMappedChannel(_mainViewModel.GuitarNoteChannelSetting.Value, udpIntake.CurrentGuitarNotes.Value);
+        SetMappedChannel(_mainViewModel.BassNoteChannelSetting.Value, udpIntake.CurrentBassNotes.Value);
+        SetMappedChannel(_mainViewModel.DrumNoteChannelSetting.Value, udpIntake.CurrentDrumNotes.Value);
+        SetMappedChannel(_mainViewModel.VocalsNoteChannelSetting.Value, (byte)udpIntake.CurrentVocalNote.Value);
+        SetMappedChannel(_mainViewModel.Harmony0NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony0Note.Value);
+        SetMappedChannel(_mainViewModel.Harmony1NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony1Note.Value);
+        SetMappedChannel(_mainViewModel.Harmony2NoteChannelSetting.Value, (byte)udpIntake.CurrentHarmony2Note.Value);
 
-        controller.SetChannel(_mainViewModel.BpmChannelSetting.Value, (byte)Udp.UdpIntake.BeatsPerMinute.Value);
-        controller.SetChannel(_mainViewModel.KeyFrameChannelSetting.Value, _keyFrame.NextFrame());
-        controller.SetChannel(_mainViewModel.VenueSizeSetting.Value, Udp.UdpIntake.Venue.Value);
-        controller.SetChannel(_mainViewModel.CueChangeChannelSetting.Value, udpIntake.LightingCue.Value);
-        controller.SetChannel(_mainViewModel.PostProcessingChannelSetting.Value, udpIntake.PostProcessing.Value);
-        controller.SetChannel(_mainViewModel.PauseStateSetting.Value, udpIntake.Paused.Value);
-        controller.SetChannel(_mainViewModel.BeatLineChannelSetting.Value, _beatLine.NextFrame());
-        controller.SetChannel(_mainViewModel.CurrentSingalongSetting.Value, udpIntake.Singalong.Value);
-        controller.SetChannel(_mainViewModel.CurrentSpotlightSetting.Value, udpIntake.Spotlight.Value);
-        controller.SetChannel(_mainViewModel.SongSectionSetting.Value, udpIntake.CurrentSongSection.Value);
-        controller.SetChannel(_mainViewModel.BonusEffectChannelSetting.Value, (byte)(udpIntake.BonusEffect.Value ? 255 : 0));
-        controller.SetChannel(_mainViewModel.CurrentSceneSetting.Value, udpIntake.CurrentScene.Value);
+        SetMappedChannel(_mainViewModel.BpmChannelSetting.Value, (byte)Udp.UdpIntake.BeatsPerMinute.Value);
+        SetMappedChannel(_mainViewModel.KeyFrameChannelSetting.Value, _keyFrame.NextFrame());
+        SetMappedChannel(_mainViewModel.VenueSizeSetting.Value, Udp.UdpIntake.Venue.Value);
+        SetMappedChannel(_mainViewModel.CueChangeChannelSetting.Value, udpIntake.LightingCue.Value);
+        SetMappedChannel(_mainViewModel.PostProcessingChannelSetting.Value, udpIntake.PostProcessing.Value);
+        SetMappedChannel(_mainViewModel.PauseStateSetting.Value, udpIntake.Paused.Value);
+        SetMappedChannel(_mainViewModel.BeatLineChannelSetting.Value, _beatLine.NextFrame());
+        SetMappedChannel(_mainViewModel.CurrentSingalongSetting.Value, udpIntake.Singalong.Value);
+        SetMappedChannel(_mainViewModel.CurrentSpotlightSetting.Value, udpIntake.Spotlight.Value);
+        SetMappedChannel(_mainViewModel.SongSectionSetting.Value, udpIntake.CurrentSongSection.Value);
+        SetMappedChannel(_mainViewModel.BonusEffectChannelSetting.Value, (byte)(udpIntake.BonusEffect.Value ? 255 : 0));
+        SetMappedChannel(_mainViewModel.CurrentSceneSetting.Value, udpIntake.CurrentScene.Value);
 
         var channels = _mainViewModel.MasterDimmerSettings.Channel;
         var values = _mainViewModel.MasterDimmerValues.Channel;
@@ -333,13 +341,17 @@ public class SerialTalker: IDisposable
 
     public void Dispose()
     {
-        LightingOutput.CommandReceived -= OnStageKitEvent;
+        SerialEnabled = false;
+        UsbDeviceMonitor.SerialDeviceAdded -= SerialDeviceAdded;
+        _timer?.Stop();
+        _cueWorker?.StopAsync().GetAwaiter().GetResult();
         UnsubscribePulses();
         _manualStrobeFlasher.Stop(SetStrobeChannelsForManualFlashAsync);
         StatusFooter.UpdateStatus("Serial", IntegrationStatus.Off);
         if (controller != null)
         {
-            controller.Dispose();
+            try { if (controller.IsOpen) { controller.ClearBuffer(); controller.WriteSafe().GetAwaiter().GetResult(); } }
+            finally { controller.Dispose(); }
         }
         _timer?.Stop();
         _timer?.Dispose();

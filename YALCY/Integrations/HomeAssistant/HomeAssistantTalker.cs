@@ -196,7 +196,7 @@ public sealed class HomeAssistantTalker : IDisposable
             return;
         }
 
-        LightingOutput.CommandReceived += OnStageKitEvent;
+        LightingOutput.AttachOutput(OnStageKitEvent);
         _isSubscribedToStageKit = true;
     }
 

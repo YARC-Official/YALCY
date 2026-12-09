@@ -16,8 +16,9 @@ namespace YALCY.Integrations.RB3E;
     {
         private static IPAddress IPAddress = IPAddress.Parse("255.255.255.255"); // "this" network's broadcast address
         private const int Port = 21070; // That is what RB3E uses
-        private static UdpClient? _sendClient;
-        private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "RB3E", $"RB3E manual strobe error: {ex.Message}"));
+        private UdpClient? _sendClient;
+        private OutputCommandWorker? _cueWorker;
+    private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "RB3E", $"RB3E manual strobe error: {ex.Message}"));
         private MainWindowViewModel? _mainViewModel;
 
         public void EnableRb3eTalker(bool isEnabled, MainWindowViewModel? viewModel = null)
@@ -30,14 +31,14 @@ namespace YALCY.Integrations.RB3E;
             if (isEnabled)
             {
                 if (_sendClient != null) return;
-                LightingOutput.CommandReceived += OnStageKitEvent;
-                StatusFooter.UpdateStatus("RB3E", IntegrationStatus.Connected);
                 _sendClient = new UdpClient { EnableBroadcast = true };
+                (_cueWorker ??= new OutputCommandWorker("RB3E", OnStageKitEvent)).Start();
+                StatusFooter.UpdateStatus("RB3E", IntegrationStatus.Connected);
             }
             else
             {
                 if (_sendClient == null) return;
-                LightingOutput.CommandReceived -= OnStageKitEvent;
+                _cueWorker?.StopAsync().GetAwaiter().GetResult();
                 _manualStrobeFlasher.Stop(SetManualStrobeStateAsync);
                 StatusFooter.UpdateStatus("RB3E", IntegrationStatus.Off);
                 SendPacket(LightingCommand.DisableAll, 0x00);
@@ -90,7 +91,7 @@ namespace YALCY.Integrations.RB3E;
             return Task.CompletedTask;
         }
 
-        private static void SendPacket(LightingCommand commandId, byte parameter)
+        private void SendPacket(LightingCommand commandId, byte parameter)
         {
             var packetData = new byte[]
             {

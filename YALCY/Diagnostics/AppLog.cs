@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
@@ -75,7 +76,10 @@ public static class AppLog
                         if (File.Exists(previous)) File.Move(previous, FilePath + "." + i, true);
                     }
                 }
-                File.AppendAllText(FilePath, entry + Environment.NewLine);
+                var batch = new StringBuilder().AppendLine(entry.ToString());
+                for (var i = 1; i < 64 && Pending.Reader.TryRead(out var next); i++)
+                    batch.AppendLine(next.ToString());
+                File.AppendAllText(FilePath, batch.ToString());
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {

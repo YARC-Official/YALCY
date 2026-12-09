@@ -42,6 +42,7 @@ public sealed class WledTalker : IDisposable
     private readonly WledSender _sender = new();
 
     // Strobe and flash controllers
+    private OutputCommandWorker? _cueWorker;
     private readonly ManualStrobeFlasher _manualStrobeFlasher =
         new(ex => Console.WriteLine($"WLED manual strobe error: {ex.Message}"));
 
@@ -367,7 +368,11 @@ public sealed class WledTalker : IDisposable
 
         // Send closing blackout frame before disconnecting
         ClearAllLeds();
-        RenderAndFlushFrame();
+        lock (Lock)
+        {
+            Array.Clear(_outputBuffer);
+            if (_sender.IsActive) _sender.SendFrame(_outputBuffer.AsSpan(0, _ledCount), _protocol, _timeoutSeconds);
+        }
 
         StatusFooter.UpdateStatus("WLED", IntegrationStatus.Off);
         UpdateStatusMessage("WLED disabled.");
@@ -634,7 +639,7 @@ public sealed class WledTalker : IDisposable
         if (_isSubscribed) return;
         _isSubscribed = true;
 
-        LightingOutput.CommandReceived += OnStageKitEvent;
+        (_cueWorker ??= new OutputCommandWorker("WLED", OnStageKitEvent)).Start();
 
         if (_mainViewModel?.UdpIntake != null)
         {
@@ -647,7 +652,7 @@ public sealed class WledTalker : IDisposable
         if (!_isSubscribed) return;
         _isSubscribed = false;
 
-        LightingOutput.CommandReceived -= OnStageKitEvent;
+        _cueWorker?.StopAsync().GetAwaiter().GetResult();
 
         if (_mainViewModel?.UdpIntake != null)
         {
@@ -751,6 +756,7 @@ public sealed class WledTalker : IDisposable
     private void OnUdpPacketProcessed(byte[] packet)
     {
         if (!_isEnabled || packet == null || packet.Length < UdpIntake.MIN_PACKET_SIZE) return;
+        if (LightingOutput.IsOutputSuppressed) { _lastDrumsRaw = packet[(int)UdpIntake.ByteIndexName.DrumsNotes]; return; }
 
         try
         {
@@ -767,19 +773,17 @@ public sealed class WledTalker : IDisposable
                     // Trigger instant high-intensity White pulse
                     _snareAccentLevel = _snareFlashIntensity;
                     _decayTimer?.Change(16, 16);
-                    RenderAndFlushFrame();
                 }
                 else if ((newlyPressedDrums & 0x01) != 0) // Kick drum hit!
                 {
                     // Subtle punch on kick
                     _snareAccentLevel = (byte)Math.Max((int)_snareAccentLevel, (int)(_snareFlashIntensity * 0.65f));
                     _decayTimer?.Change(16, 16);
-                    RenderAndFlushFrame();
                 }
             }
 
             // 2. Beat Line Pulse
-            byte beat = packet[(int)UdpIntake.ByteIndexName.Beat];
+            byte beat = packet[(int)UdpIntake.ByteIndexName.Beat - (packet[4] < 5 ? 2 : 0)];
             if (beat == 1 && _rhythmicWhiteAccentEnabled)
             {
                 _beatAccentLevel = _beatPulseIntensity;
@@ -789,7 +793,7 @@ public sealed class WledTalker : IDisposable
             // 3. Star Power / Bonus Effect
             if (_starPowerPulseEnabled)
             {
-                byte bonus = packet[(int)UdpIntake.ByteIndexName.BonusEffect];
+                byte bonus = packet[(int)UdpIntake.ByteIndexName.BonusEffect - (packet[4] < 5 ? 2 : 0)];
                 _isStarPowerActive = bonus == 1;
             }
             else
@@ -811,7 +815,9 @@ public sealed class WledTalker : IDisposable
     {
         if (!_isEnabled) return;
 
-        bool stateChanged = false;
+        bool stateChanged = _snareAccentLevel > 0 || _beatAccentLevel > 0;
+        // Render the initial pulse at full intensity before decaying it.
+        if (stateChanged && !_isStrobeActive) RenderAndFlushFrame();
 
         // Snare decay (~40ms quick flash)
         if (_snareAccentLevel > 0)
@@ -829,11 +835,9 @@ public sealed class WledTalker : IDisposable
             stateChanged = true;
         }
 
-        if (stateChanged && !_isStrobeActive)
-        {
+        if (stateChanged && !_isStrobeActive && _snareAccentLevel == 0 && _beatAccentLevel == 0)
             RenderAndFlushFrame();
-        }
-        else if (!stateChanged)
+        if (!stateChanged)
         {
             // Accents reached zero: pause the background decay timer to consume 0 CPU cycles
             _decayTimer?.Change(Timeout.Infinite, Timeout.Infinite);
@@ -860,6 +864,7 @@ public sealed class WledTalker : IDisposable
             lock (Lock)
             {
                 if (!_isEnabled || !_sender.IsActive) return;
+                if (LightingOutput.IsOutputSuppressed) Array.Clear(_outputBuffer);
                 _sender.SendFrame(_outputBuffer.AsSpan(0, _ledCount), _protocol, _timeoutSeconds);
             }
         }
@@ -967,6 +972,8 @@ public sealed class WledTalker : IDisposable
 
             // 4. Apply physical strip geometry transforms (reverse direction & start offset)
             ApplyGeometryTransforms();
+
+            if (LightingOutput.IsOutputSuppressed) Array.Clear(_outputBuffer);
 
             // 5. Send frame to physical WLED controller (if enabled and connected)
             if (_isEnabled)
@@ -1638,10 +1645,11 @@ public sealed class WledTalker : IDisposable
     /// </summary>
     public async Task TestWhiteBlinderAsync()
     {
-        if (!_isEnabled) return;
+        if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
 
         lock (Lock)
         {
+            if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
             Array.Fill(_outputBuffer, WledRgbwColor.PureWhite.ApplyBrightness(_masterBrightness, _whiteBrightness));
             _sender.SendFrame(_outputBuffer.AsSpan(0, _ledCount), _protocol, _timeoutSeconds);
             OnFrameRendered?.Invoke(_outputBuffer, _ledCount, _reverseDirection, _startOffset);
@@ -1657,10 +1665,11 @@ public sealed class WledTalker : IDisposable
     /// </summary>
     public async Task TestColorAsync(WledRgbwColor color, int durationMs = 1000)
     {
-        if (!_isEnabled) return;
+        if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
 
         lock (Lock)
         {
+            if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
             Array.Fill(_outputBuffer, color.ApplyBrightness(_masterBrightness, _whiteBrightness));
             _sender.SendFrame(_outputBuffer.AsSpan(0, _ledCount), _protocol, _timeoutSeconds);
             OnFrameRendered?.Invoke(_outputBuffer, _ledCount, _reverseDirection, _startOffset);
@@ -1676,10 +1685,11 @@ public sealed class WledTalker : IDisposable
     /// </summary>
     public async Task TestStageKitPodsAsync()
     {
-        if (!_isEnabled) return;
+        if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
 
         lock (Lock)
         {
+            if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
             int podSize = Math.Max(1, _ledCount / 4);
             for (int i = 0; i < _ledCount; i++)
             {
@@ -1709,7 +1719,7 @@ public sealed class WledTalker : IDisposable
     /// </summary>
     public async Task TestColorChaseAsync(CancellationToken token = default)
     {
-        if (!_isEnabled) return;
+        if (!_isEnabled || LightingOutput.IsOutputSuppressed) return;
 
         WledRgbwColor[] testColors = [
             WledRgbwColor.StageKitBlue,
@@ -1725,6 +1735,7 @@ public sealed class WledTalker : IDisposable
 
             lock (Lock)
             {
+                if (!_isEnabled || LightingOutput.IsOutputSuppressed) break;
                 Array.Fill(_outputBuffer, col.ApplyBrightness(_masterBrightness, _whiteBrightness));
                 _sender.SendFrame(_outputBuffer.AsSpan(0, _ledCount), _protocol, _timeoutSeconds);
                 OnFrameRendered?.Invoke(_outputBuffer, _ledCount, _reverseDirection, _startOffset);
@@ -1985,6 +1996,7 @@ public sealed class WledTalker : IDisposable
 
     public void Dispose()
     {
+        _isEnabled = false;
         _heartbeatTimer?.Dispose();
         _heartbeatTimer = null;
 

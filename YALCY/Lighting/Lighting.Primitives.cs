@@ -137,7 +137,7 @@ public class ListenPattern : LightingPattern
     {
         try
         {
-            await Task.Delay(200, run.Token).ConfigureAwait(false);
+            await PatternScheduler.DelayAsync(TimeSpan.FromMilliseconds(200), run.Token).ConfigureAwait(false);
             lock (_gate)
             {
                 // An overlapping flash of the same bank supersedes the previous off edge.
@@ -214,7 +214,7 @@ internal static class PatternClock
                 var now = clock.Elapsed.TotalMilliseconds;
                 // Do not burst obsolete steps if the process was suspended or badly delayed.
                 if (deadline <= now) deadline = now + interval;
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, deadline - now)), run.Token).ConfigureAwait(false);
+                await PatternScheduler.DelayAsync(TimeSpan.FromMilliseconds(Math.Max(1, deadline - now)), run.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (run.Token.IsCancellationRequested) { }

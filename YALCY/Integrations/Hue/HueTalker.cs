@@ -21,16 +21,91 @@ namespace YALCY.Integrations.Hue;
 
 public class HueTalker : IDisposable
 {
-    private static StreamingGroup? _streamingGroup;
-    private static EntertainmentLayer? _baseEntLayer;
-    private static EntertainmentLayer? _effectLayer;
-    private static HueResponse<EntertainmentConfiguration>? _entArea;
+    private StreamingGroup? _streamingGroup;
+    private EntertainmentLayer? _baseEntLayer;
+    private EntertainmentLayer? _effectLayer;
+    private HueResponse<EntertainmentConfiguration>? _entArea;
     private StreamingHueClient? _client;
     private CancellationTokenSource? _cancellationTokenSource;
     private MainWindowViewModel? _mainViewModel;
-    private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "Hue", $"Hue manual strobe error: {ex.Message}"));
+    private OutputCommandWorker? _cueWorker;
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
+    private readonly ConnectionRecovery _recovery = new();
+    private Task? _streamTask;
+    private volatile bool _wantStreaming;
 
     public async Task EnableHue(bool isEnabled, string? bridgeIp, MainWindowViewModel? viewModel = null)
+    {
+        _wantStreaming = isEnabled;
+        _recovery.Stop();
+        await _connectionGate.WaitAsync();
+        try
+        {
+            if (_wantStreaming != isEnabled) return;
+            if (viewModel != null) _mainViewModel = viewModel;
+            if (isEnabled)
+            {
+                await ConnectHueCoreAsync(true, bridgeIp, viewModel);
+                if (_wantStreaming)
+                    _recovery.Start("Hue", () => _streamingActive, async token =>
+                    {
+                        await _connectionGate.WaitAsync(token);
+                        try
+                        {
+                            if (token.IsCancellationRequested || !_wantStreaming || _streamingActive) return;
+                            var vm = _mainViewModel;
+                            if (vm == null || string.IsNullOrWhiteSpace(vm.HueAuthResult?.Username) ||
+                                string.IsNullOrWhiteSpace(vm.HueAuthResult?.StreamingClientKey)) return;
+                            await ConnectHueCoreAsync(true, vm.HueBridgeIp, vm);
+                        }
+                        finally { _connectionGate.Release(); }
+                    });
+            }
+            else await ConnectHueCoreAsync(false, bridgeIp, viewModel);
+        }
+        finally { _connectionGate.Release(); }
+    }
+
+    private async Task CloseTransportAsync()
+    {
+        var wasStreaming = _streamingActive;
+        _streamingActive = false;
+        if (_cueWorker != null) await _cueWorker.StopAsync();
+        _manualStrobeFlasher.Stop();
+        var source = _cancellationTokenSource;
+        var oldClient = _client;
+        var stream = _streamTask;
+        _cancellationTokenSource = null;
+        _client = null;
+        _streamTask = null;
+        lock (_ledStateLock)
+        {
+            _blueMask = _greenMask = _yellowMask = _redMask = 0;
+            _strobeRunning = false;
+            _baseEntLayer?.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+            _effectLayer?.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+            _baseEntLayer = null;
+            _effectLayer = null;
+            _streamingGroup = null;
+            _entArea = null;
+        }
+        // Give the active transport a chance to send the black frame before releasing its group.
+        if (wasStreaming && stream != null && !stream.IsCompleted)
+            await Task.Delay(OutputRefreshRates.HueIntervalMs * 2);
+        source?.Cancel();
+        try { oldClient?.Dispose(); }
+        catch (Exception ex) { AppLog.Write(LogLevel.Warning, "Hue", $"Closing stream: {ex.Message}"); }
+        if (stream != null)
+        {
+            try { await stream.WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (TimeoutException) { AppLog.Write(LogLevel.Warning, "Hue", "Previous streaming loop did not stop within three seconds."); }
+        }
+        source?.Dispose();
+    }
+
+    private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "Hue", $"Hue manual strobe error: {ex.Message}"));
+
+    private async Task ConnectHueCoreAsync(bool isEnabled, string? bridgeIp, MainWindowViewModel? viewModel = null)
     {
         AppLog.Write(LogLevel.Debug, "Hue", "EnableHue called.");
 
@@ -49,6 +124,8 @@ public class HueTalker : IDisposable
 
         if (isEnabled)
         {
+            if (_streamingActive) return;
+            await CloseTransportAsync();
             AppLog.Write(LogLevel.Information, "Hue", "Enabling Hue.");
             StatusFooter.UpdateStatus("Hue", IntegrationStatus.Connecting);
             var (isValid, statusMessage) = Helpers.IpValidator(bridgeIp);
@@ -75,13 +152,14 @@ public class HueTalker : IDisposable
             {
                 // Get the entertainment group
                 var all = await _client.LocalHueApi.GetEntertainmentConfigurationsAsync();
-                var group = all.Data.FirstOrDefault(g => g.Metadata?.Name.ToLower() == "yarg");
+                var group = all.Data.FirstOrDefault(g => string.Equals(g.Metadata?.Name, "yarg", StringComparison.OrdinalIgnoreCase));
 
                 if (group == null)
                 {
                     mainViewModel.HueEntertainmentGroupStatus = "Entertainment Group Status: No Entertainment Group found named 'YARG', use your Hue app to make it.";
                     StatusFooter.UpdateStatus("Hue", IntegrationStatus.Error,
                         "The bridge has no entertainment group named 'YARG'. Create one in the Hue app and add your lights, then enable Hue again.");
+                    await CloseTransportAsync();
                     return;
                 }
                 else
@@ -113,24 +191,23 @@ public class HueTalker : IDisposable
                     ApplyStrobeIdle();
                 }
 
-                LightingOutput.CommandReceived += SendRequest;
+                _streamingActive = true;
+                (_cueWorker ??= new OutputCommandWorker("Hue", SendRequest)).Start();
 
                 StatusFooter.UpdateStatus("Hue", IntegrationStatus.Connected);
-                _streamingActive = true;
 
-                // YALCY only reacts to changes. Re-send the current cue/strobe so Hue doesn't wait for the next cue.
-                mainViewModel.UdpIntake.ReplayOutputState();
+                // Current color banks are replayed to Hue only by its worker on attach.
 
                 // Stream in the background. AutoUpdateAsync only returns when streaming stops; awaiting it here
                 // blocked YALCY's startup sequence, so the UDP intake (started after Hue) never came up.
                 var client = _client;
                 var streamingGroup = _streamingGroup;
                 var token = _cancellationTokenSource.Token;
-                _ = Task.Run(async () =>
+                _streamTask = Task.Run(async () =>
                 {
                     try
                     {
-                        await client.AutoUpdateAsync(streamingGroup, token, 50, onlySendDirtyStates: false);
+                        await client.AutoUpdateAsync(streamingGroup, token, OutputRefreshRates.HueIntervalMs, onlySendDirtyStates: false);
                     }
                     catch (OperationCanceledException)
                     {
@@ -138,12 +215,13 @@ public class HueTalker : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        StatusFooter.UpdateStatus("Hue", IntegrationStatus.Error,
-                            $"Entertainment streaming to bridge {bridgeIp} stopped unexpectedly: {ex.GetType().Name}: {ex.Message} Check bridge connectivity, then disable and re-enable Hue.");
+                        if (ReferenceEquals(_client, client) && !token.IsCancellationRequested)
+                            StatusFooter.UpdateStatus("Hue", IntegrationStatus.Error,
+                            $"Entertainment streaming to bridge {bridgeIp} stopped unexpectedly: {ex.GetType().Name}: {ex.Message} Checking bridge connectivity; automatic retry is enabled.");
                     }
                     finally
                     {
-                        _streamingActive = false;
+                        if (ReferenceEquals(_client, client) && !token.IsCancellationRequested) _streamingActive = false;
                     }
                 });
             }
@@ -153,10 +231,7 @@ public class HueTalker : IDisposable
                     $"Bridge {bridgeIp} denied access while starting entertainment streaming. Press the bridge link button and register YALCY again.");
                 mainViewModel.HueStreamingClientStatus = $"Streaming Client Status: Streaming Client not created. Unauthorized access. Remember to push the link button on the bridge before registering!";
 
-                // Reset the HueAuthResult in case it's invalid
-                mainViewModel.HueAuthResult.Username = "";
-                mainViewModel.HueAuthResult.StreamingClientKey = "";
-                mainViewModel.HueAuthResult.Ip = "";
+                // Preserve credentials: a busy/unavailable bridge is not proof they are invalid.
             }
             catch (NullReferenceException ex)
             {
@@ -178,22 +253,13 @@ public class HueTalker : IDisposable
                     $"Could not initialize entertainment streaming on bridge {bridgeIp}: {ex.GetType().Name}: {ex.Message}");
                 mainViewModel.HueMessage = $"Error: {ex.Message}";
             }
+            if (!_streamingActive) await CloseTransportAsync();
         }
         else
         {
             AppLog.Write(LogLevel.Information, "Hue", "Disabling Hue.");
-            _streamingActive = false;
-            // Cancel any ongoing operations
-            _manualStrobeFlasher.Stop(SetManualStrobeStateAsync);
-            _cancellationTokenSource?.Cancel();
-
-            // Remove event handlers
-            LightingOutput.CommandReceived -= SendRequest;
+            await CloseTransportAsync();
             StatusFooter.UpdateStatus("Hue", IntegrationStatus.Off);
-
-            // Dispose of the client and cancellation token
-            _cancellationTokenSource?.Dispose();
-            _client?.Dispose();
 
             mainViewModel.HueStreamingActiveStatus = "Streaming Active Status: Streaming is stopped";
         }
@@ -261,7 +327,7 @@ public class HueTalker : IDisposable
             if (_mainViewModel == null) return null;
             _mainViewModel.HueStreamingClientStatus = "Streaming Client Status: Attempting to create streaming client...";
 
-            var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25)); // Set timeout
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25)); // Set timeout
             var client = await Task.Run(() => new StreamingHueClient(bridgeIp, username, streamingClientKey), cts.Token);
 
             _mainViewModel.HueStreamingClientStatus = "Streaming Client Status: Streaming Client created.";
@@ -291,7 +357,7 @@ public class HueTalker : IDisposable
 
     private void SendRequest(LightingCommand commandId, byte parameter)
     {
-        if (_entArea != null && _entArea.Data.First().Status != EntertainmentConfigurationStatus.active)
+        if (commandId != LightingCommand.DisableAll && _entArea != null && _entArea.Data.First().Status != EntertainmentConfigurationStatus.active)
         {
             return;
         }
@@ -336,6 +402,11 @@ public class HueTalker : IDisposable
                 case LightingCommand.DisableAll:
                     StopStrobe();
                     _blueMask = _greenMask = _yellowMask = _redMask = 0;
+                    if (LightingOutput.IsOutputSuppressed)
+                    {
+                        _baseEntLayer?.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+                        _effectLayer?.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+                    }
                     break;
 
                 default:
@@ -353,7 +424,6 @@ public class HueTalker : IDisposable
     private byte _redMask;
     private bool _strobeRunning;
     private volatile bool _streamingActive;
-    private volatile bool _testStrobeActive;
     private int _testStrobeRunning;
 
     /// <summary>
@@ -362,7 +432,7 @@ public class HueTalker : IDisposable
     /// </summary>
     public async Task TestStrobeAsync(MainWindowViewModel viewModel)
     {
-        if (!_streamingActive || _baseEntLayer == null)
+        if (LightingOutput.IsOutputSuppressed || !_streamingActive || _baseEntLayer == null)
         {
             viewModel.SetHueLampStatus("Strobe test: Hue is not streaming. Turn Hue on and wait for 'Streaming is active'.");
             return;
@@ -373,13 +443,13 @@ public class HueTalker : IDisposable
             return;
         }
 
+        var testClient = _client;
         try
         {
             viewModel.SetHueLampStatus(HasDedicatedStrobeLamps()
                 ? "Strobe test: flashing the strobe lamps for 3 seconds..."
                 : "Strobe test: no lamp is set to 'Strobe', flashing all lamps for 3 seconds...");
 
-            _testStrobeActive = true;
             lock (_ledStateLock)
             {
                 _strobeRunning = true;
@@ -390,8 +460,7 @@ public class HueTalker : IDisposable
         }
         finally
         {
-            _testStrobeActive = false;
-            StopStrobe();
+            if (ReferenceEquals(testClient, _client)) StopStrobe();
             Interlocked.Exchange(ref _testStrobeRunning, 0);
             viewModel.SetHueLampStatus("Strobe test: done.");
         }
@@ -472,6 +541,12 @@ public class HueTalker : IDisposable
             return;
         }
 
+        if (LightingOutput.IsOutputSuppressed)
+        {
+            layer.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+            _effectLayer?.SetState(CancellationToken.None, new RGBColor("000000"), 0);
+            return;
+        }
         var settings = _lampSettings;
         var lights = layer.OrderBy(x => x.Id).ToList();
         var autoLights = lights.Where(l => settings.RoleFor(l.Id) == HueLampRoles.Auto).ToList();
@@ -531,7 +606,7 @@ public class HueTalker : IDisposable
         var settings = _lampSettings;
         foreach (var light in layer.Where(l => settings.RoleFor(l.Id) == HueLampRoles.Strobe))
         {
-            light.SetState(CancellationToken.None, new RGBColor(settings.IdleColor), settings.IdleBrightness);
+            light.SetState(CancellationToken.None, new RGBColor(settings.IdleColor), LightingOutput.IsOutputSuppressed ? 0 : settings.IdleBrightness);
         }
     }
 
@@ -570,14 +645,16 @@ public class HueTalker : IDisposable
             return Task.CompletedTask;
         }
 
-        // The safety blackout (no data from YARG) would swallow the test flashes, so the test bypasses it.
-        if (LightingOutput.IsOutputSuppressed && !_testStrobeActive)
+        // All tests must obey global blackout.
+        if (LightingOutput.IsOutputSuppressed)
         {
             isOn = false;
         }
 
         lock (_ledStateLock)
         {
+            if (isOn && cancellationToken.IsCancellationRequested) return Task.CompletedTask;
+            if (LightingOutput.IsOutputSuppressed) isOn = false;
             if (HasDedicatedStrobeLamps())
             {
                 var settings = _lampSettings;
@@ -671,9 +748,11 @@ public class HueTalker : IDisposable
 
     public void Dispose()
     {
-        _manualStrobeFlasher.Stop(SetManualStrobeStateAsync);
+        _wantStreaming = false;
+        _recovery.Stop();
+        _cueWorker?.StopAsync().GetAwaiter().GetResult();
+        _manualStrobeFlasher.Stop();
         _cancellationTokenSource?.Cancel();
         _client?.Dispose();
-        _cancellationTokenSource?.Dispose();
     }
 }

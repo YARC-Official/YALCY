@@ -33,7 +33,7 @@ internal static class PerformanceCounters
             valid == 0 ? 0 : ToMs(Interlocked.Read(ref _packetTicks)) / valid,
             ToMs(Interlocked.Read(ref _maxPacketTicks)), commands == 0 ? 0 : ToMs(Interlocked.Read(ref _dispatchTicks)) / commands,
             last == 0 ? null : ToMs(Stopwatch.GetTimestamp() - last), stageKitPending,
-            Interlocked.Read(ref _coalesced), GC.GetTotalMemory(false));
+            Interlocked.Read(ref _coalesced), GC.GetTotalMemory(false), OutputWorkerMetrics.Read(), YALCY.Lighting.PatternScheduler.Read());
     }
     internal static string Export(int stageKitPending = 0)
     {
@@ -45,5 +45,5 @@ internal static class PerformanceCounters
     }
     internal sealed record Snapshot(double UptimeSeconds, long ValidPackets, long InvalidPackets, long Commands,
         double MeanPacketProcessingMs, double MaxPacketProcessingMs, double MeanCommandDispatchMs, double? LastPacketAgeMs,
-        int StageKitPending, long StageKitCoalesces, long ManagedHeapBytes);
+        int StageKitPending, long StageKitCoalesces, long ManagedHeapBytes, OutputWorkerMetrics.Snapshot[] Outputs, YALCY.Lighting.PatternScheduler.Snapshot Scheduler);
 }

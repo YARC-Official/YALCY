@@ -62,12 +62,14 @@ public partial class MainWindowViewModel
 
     public static void OnOpenRgbDeviceInserted(Device device)
     {
-        Dispatcher.UIThread.InvokeAsync(() => OpenRgbDevices?.Add(device));
+        if (Avalonia.Application.Current?.ApplicationLifetime == null || Dispatcher.UIThread.CheckAccess()) OpenRgbDevices?.Add(device);
+        else Dispatcher.UIThread.Post(() => OpenRgbDevices?.Add(device));
     }
 
     public static void OnOpenRgbDeviceRemoved(Device device)
     {
-        Dispatcher.UIThread.InvokeAsync(() => OpenRgbDevices != null && OpenRgbDevices.Remove(device));
+        if (Avalonia.Application.Current?.ApplicationLifetime == null || Dispatcher.UIThread.CheckAccess()) OpenRgbDevices?.Remove(device);
+        else Dispatcher.UIThread.Post(() => { OpenRgbDevices?.Remove(device); });
     }
 
     public static void ClearOpenRgbVisualList()
