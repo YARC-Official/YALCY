@@ -348,21 +348,6 @@ static async Task WaitFor(Func<bool> predicate)
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
     while (!predicate()) await Task.Delay(10, timeout.Token);
 }
-public sealed class TestConfig { public int Value { get; set; } }
-internal sealed class TestClock : TimeProvider
-{
-    private long _timestamp;
-    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-    public override long GetTimestamp() => _timestamp;
-    public void Advance(TimeSpan span) => _timestamp += span.Ticks;
-}
-internal sealed class TestSafetyActions : ILightingSafetyActions
-{
-    public int Entered, Exited;
-    public void EnterSafeMode() => Entered++;
-    public void ExitSafeMode(bool replayState) => Exited++;
-}
-
 static async Task TestPatternScheduler()
 {
     var start = PatternScheduler.Read();
@@ -417,4 +402,19 @@ static Task TestRefreshRates()
     }
     finally { OutputRefreshRates.Hue = oldHue; OutputRefreshRates.NetworkDmx = oldDmx; OutputRefreshRates.OpenRgb = oldRgb; }
     return Task.CompletedTask;
+}
+
+public sealed class TestConfig { public int Value { get; set; } }
+internal sealed class TestClock : TimeProvider
+{
+    private long _timestamp;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => _timestamp;
+    public void Advance(TimeSpan span) => _timestamp += span.Ticks;
+}
+internal sealed class TestSafetyActions : ILightingSafetyActions
+{
+    public int Entered, Exited;
+    public void EnterSafeMode() => Entered++;
+    public void ExitSafeMode(bool replayState) => Exited++;
 }
