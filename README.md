@@ -48,14 +48,7 @@ Rock on!
 ## 🔨 Building
 
 Git clone the repo.
-Build in IDE of choice (.NET 9 SDK for this preview).
-
-```sh
-dotnet build YALCY.sln -c Release
-dotnet run --project YALCY.RegressionTests/YALCY.RegressionTests.csproj -c Release
-```
-
-The YARG UDP tab now includes capture and performance tools. See [local preview notes](docs/LOCAL-UPDATE.md) for changes, testing instructions, and outstanding work.
+Build in IDE of choice.
 
 ## 🛡️ License
 
