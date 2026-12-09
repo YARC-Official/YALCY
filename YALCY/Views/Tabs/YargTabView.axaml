@@ -200,6 +200,13 @@
                             </StackPanel>
                         </Border>
                     </UniformGrid>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button Content="Record UDP" Click="OnStartCaptureClicked" Margin="0,0,6,4"/>
+                        <Button Content="Stop recording" Click="OnStopCaptureClicked" Margin="0,0,6,4"/>
+                        <Button Content="Export performance" Click="OnExportPerformanceClicked" Margin="0,0,6,4"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="PerformanceSummary" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource AppTextSecondary}"/>
+                    <TextBlock x:Name="CaptureSummary" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource AppTextMuted}"/>
                 </StackPanel>
             </Border>
 

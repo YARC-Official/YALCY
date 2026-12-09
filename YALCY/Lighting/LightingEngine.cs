@@ -8,6 +8,7 @@ namespace YALCY.Lighting;
 public class LightingEngine : IDisposable
 {
     private static LightingCue? _currentLightingCue;
+    private static readonly object CueGate = new();
     public static LightingCue? PreviousLightingCue;
     private bool _isEnabled;
 
@@ -59,11 +60,15 @@ public class LightingEngine : IDisposable
             return;
         }
 
-        StopCurrentCue();
-        // Set and enable the new lighting cue
-        PreviousLightingCue = _currentLightingCue;
-        _currentLightingCue = cue;
-        _currentLightingCue.Enable();
+        lock (CueGate)
+        {
+            if (LightingOutput.IsOutputSuppressed) return;
+            LightingOutput.InvalidateCue();
+            StopCurrentCue();
+            PreviousLightingCue = _currentLightingCue;
+            _currentLightingCue = cue;
+            _currentLightingCue.Enable();
+        }
     }
 
     private static void StrobeChange(byte activeStrobeSpeed)
@@ -111,8 +116,12 @@ public class LightingEngine : IDisposable
 
     internal void SuspendCurrentCue()
     {
-        StopCurrentCue();
-        _currentLightingCue = null;
+        lock (CueGate)
+        {
+            LightingOutput.InvalidateCue();
+            StopCurrentCue();
+            _currentLightingCue = null;
+        }
     }
 
     private static void StopCurrentCue()

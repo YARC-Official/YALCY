@@ -309,7 +309,7 @@ internal static class SettingsManager
         var settings = CaptureSettings(mainViewModel);
         Directory.CreateDirectory(SettingsDirectory);
         WledSettingsManager.Save(mainViewModel);
-        File.WriteAllText(SettingsFilePath, JsonConvert.SerializeObject(settings, Formatting.Indented));
+        AtomicSettingsFile.Write(SettingsFilePath, settings);
         LifxZoneAssignments = settings.LifxZoneAssignments
             .Select(assignment => new LifxZoneAssignmentSetting
             {
@@ -345,20 +345,22 @@ internal static class SettingsManager
     {
         LoadDefaults();
         AppLog.Write(LogLevel.Information, "Settings", $"Loading settings: {filePath}");
-        try
+        foreach (var candidate in new[] { filePath, filePath + ".bak" })
         {
-            var container = JsonConvert.DeserializeObject<SettingsContainer>(File.ReadAllText(filePath));
-            if (container == null)
-                throw new JsonSerializationException("Settings must contain an object.");
-            ApplySettings(container);
+            if (!File.Exists(candidate)) continue;
+            try
+            {
+                ApplySettings(AtomicSettingsFile.Read<SettingsContainer>(candidate));
+                if (candidate != filePath) AppLog.Write(LogLevel.Warning, "Settings", "Recovered settings from backup.");
+                return;
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                LoadDefaults();
+                AppLog.Write(LogLevel.Warning, "Settings", $"Could not load {candidate} ({ex.GetType().Name}).");
+            }
         }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
-        {
-            // Reset again in case applying settings had already begun.
-            LoadDefaults();
-            AppLog.Write(LogLevel.Warning, "Settings",
-                $"Could not load settings from {filePath} ({ex.GetType().Name}). Using defaults.");
-        }
+        AppLog.Write(LogLevel.Information, "Settings", "Using default settings.");
     }
 
     private static void ApplySettings(SettingsContainer container)

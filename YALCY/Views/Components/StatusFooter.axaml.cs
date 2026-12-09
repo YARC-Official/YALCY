@@ -5,6 +5,7 @@ using Avalonia.Controls.Shapes;
 using Avalonia.Threading;
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 
 namespace YALCY.Views.Components;
 
@@ -23,7 +24,7 @@ public partial class StatusFooter : UserControl
     public static event Action<string, string>? StatusColorChanged;
     
     // Dictionary to store current status colors
-    private static readonly Dictionary<string, string> _statusColors = new()
+    private static readonly ConcurrentDictionary<string, string> _statusColors = new(new Dictionary<string, string>
     {
         { "Govee LAN", "#808080" },
         { "WiZ", "#808080" },
@@ -39,7 +40,7 @@ public partial class StatusFooter : UserControl
         { "HomeAssistant", "#808080" },
         { "OpenRGB", "#808080" },
         { "WLED", "#808080" }, { "WLED Serial", "#808080" }, { "Glow Worm", "#808080" }
-    };
+    });
 
     // References to the status ellipses
     private Ellipse? _goveeStatusEllipse;
@@ -81,41 +82,24 @@ public partial class StatusFooter : UserControl
         _wledSerialStatusEllipse = this.FindControl<Ellipse>("WledSerialStatusEllipse");
         _glowWormStatusEllipse = this.FindControl<Ellipse>("GlowWormStatusEllipse");
         
-        // Subscribe to status change events
-        StatusColorChanged += OnStatusColorChanged;
-        
-        // Initialize with default colors
+        AttachedToVisualTree += (_, _) =>
+        {
+            StatusColorChanged += OnStatusColorChanged;
+            UpdateAllStatusColors();
+        };
         UpdateAllStatusColors();
     }
 
     private void OnStatusColorChanged(string integrationName, string color)
     {
-        // Avoid unnecessary updates when the color has not changed.
-        if (_statusColors.TryGetValue(integrationName, out string currentColor) && currentColor == color)
+        void Apply()
         {
-            return; // The color is already correct.
+            var ellipse = GetEllipseForIntegration(integrationName);
+            if (ellipse != null && _statusColors.TryGetValue(integrationName, out var latest))
+                ellipse.Fill = new SolidColorBrush(Color.Parse(latest));
         }
-        
-        _statusColors[integrationName] = color;
-        
-        // Update the corresponding ellipse color on UI thread
-        var ellipse = GetEllipseForIntegration(integrationName);
-        if (ellipse != null)
-        {
-            // Only invoke if we're not already on UI thread
-            if (!Dispatcher.UIThread.CheckAccess())
-            {
-                Dispatcher.UIThread.InvokeAsync(() =>
-                {
-                    ellipse.Fill = new SolidColorBrush(Color.Parse(color));
-                });
-            }
-            else
-            {
-                // We're already on UI thread, update directly
-                ellipse.Fill = new SolidColorBrush(Color.Parse(color));
-            }
-        }
+        if (Dispatcher.UIThread.CheckAccess()) Apply();
+        else Dispatcher.UIThread.Post(Apply);
     }
 
     private Ellipse? GetEllipseForIntegration(string integrationName)
@@ -147,7 +131,7 @@ public partial class StatusFooter : UserControl
         // Initialize all status colors to default (gray)
         foreach (var kvp in _statusColors)
         {
-            StatusColorChanged?.Invoke(kvp.Key, kvp.Value);
+            OnStatusColorChanged(kvp.Key, kvp.Value);
         }
     }
 
@@ -176,6 +160,7 @@ public partial class StatusFooter : UserControl
             return; // The color is already correct.
         }
         
+        _statusColors[integrationName] = color;
         StatusColorChanged?.Invoke(integrationName, color);
     }
 
@@ -189,6 +174,7 @@ public partial class StatusFooter : UserControl
             return; // The color is already correct.
         }
         
+        _statusColors[integrationName] = color;
         StatusColorChanged?.Invoke(integrationName, color); 
     }
 
@@ -200,6 +186,7 @@ public partial class StatusFooter : UserControl
             return; // The color is already correct.
         }
         
+        _statusColors[integrationName] = color;
         StatusColorChanged?.Invoke(integrationName, color);
     }
 

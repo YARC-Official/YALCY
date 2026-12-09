@@ -32,7 +32,7 @@ namespace YALCY.Integrations.RB3E;
                 if (_sendClient != null) return;
                 LightingOutput.CommandReceived += OnStageKitEvent;
                 StatusFooter.UpdateStatus("RB3E", IntegrationStatus.Connected);
-                _sendClient = new UdpClient();
+                _sendClient = new UdpClient { EnableBroadcast = true };
             }
             else
             {
@@ -86,7 +86,7 @@ namespace YALCY.Integrations.RB3E;
 
         private Task SetManualStrobeStateAsync(bool isOn, CancellationToken cancellationToken)
         {
-            SendPacket(isOn ? LightingCommand.StrobeFastest : LightingCommand.StrobeOff, 0x00);
+            SendPacket(isOn && !LightingOutput.IsOutputSuppressed && !cancellationToken.IsCancellationRequested ? LightingCommand.StrobeFastest : LightingCommand.StrobeOff, 0x00);
             return Task.CompletedTask;
         }
 

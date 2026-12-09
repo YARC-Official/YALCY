@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -30,6 +31,7 @@ public partial class UdpIntake : ReactiveObject
     private MainWindowViewModel? _mainViewModel;
     private readonly List<PlayerStarPowerPacketMembers> _playerStarPowerMembers = new();
     private CancellationTokenSource? _fogDurationCts;
+    private readonly object _fogGate = new();
     private bool _rawFogState;
     private bool _effectiveFogState;
     private LightingSafetyController? _safetyController;
@@ -48,15 +50,17 @@ public partial class UdpIntake : ReactiveObject
     public class DatapacketMember<T> : IDatapacketMember, INotifyPropertyChanged
     {
         private T _value;
+        private bool _receivedValue;
         private bool _isHighlighted;
         private readonly Func<T, string> _descriptionFunc;
-        private readonly Action<T> _onValueChangedAction;
+        private readonly Action<T>? _onValueChangedAction;
 
-        public DatapacketMember(string name, int byteNumber, Func<T, string> descriptionFunc)
+        public DatapacketMember(string name, int byteNumber, Func<T, string> descriptionFunc, Action<T>? onValueChanged = null)
         {
             Name = name;
             Index = byteNumber;
             _descriptionFunc = descriptionFunc;
+            _onValueChangedAction = onValueChanged;
             ValueDescription = _descriptionFunc(default(T)); // Initialize with default description
         }
 
@@ -82,9 +86,11 @@ public partial class UdpIntake : ReactiveObject
             get => _value;
             set
             {
-                if (EqualityComparer<T>.Default.Equals(_value, value)) return;
+                if (_receivedValue && EqualityComparer<T>.Default.Equals(_value, value)) return;
+                _receivedValue = true;
                 _value = value;
                 ValueDescription = _descriptionFunc(value);
+                _onValueChangedAction?.Invoke(value);
                 OnPropertyChanged(nameof(Value));
                 OnPropertyChanged(nameof(ValueDescription));
             }
@@ -97,6 +103,17 @@ public partial class UdpIntake : ReactiveObject
         protected void OnPropertyChanged(string propertyName)
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        }
+    }
+
+    // Descriptions are pure, and one broken observer cannot prevent other observers from receiving the event.
+    private static void RaisePacketEvent<T>(Action<T>? handlers, T value)
+    {
+        if (handlers == null) return;
+        foreach (Action<T> handler in handlers.GetInvocationList())
+        {
+            try { handler(value); }
+            catch (Exception ex) { AppLog.Write(LogLevel.Error, "UDP", $"Telemetry event consumer failed: {ex.Message}"); }
         }
     }
 
@@ -118,28 +135,28 @@ public partial class UdpIntake : ReactiveObject
     public DatapacketMember<byte> DatagramVersion { get; private set; } = new("Datagram Version", (byte)ByteIndexName.DatagramVersion, GetDatagramVersionByteDescription);
     public DatapacketMember<byte> Platform { get; private set; } = new("Platform", (byte)ByteIndexName.Platform, GetPlatformByteDescription);
     public DatapacketMember<byte> CurrentScene { get; private set; } = new("Scene", (byte)ByteIndexName.CurrentScene, GetSceneIndexByteDescription);
-    public DatapacketMember<byte> Paused { get; private set; } = new("Paused", (byte)ByteIndexName.PauseState, GetPauseByteDescription);
+    public DatapacketMember<byte> Paused { get; private set; } = new("Paused", (byte)ByteIndexName.PauseState, GetPauseByteDescription, value => RaisePacketEvent(OnPause, value));
     public static DatapacketMember<byte> Venue { get; private set; } = new("Venue", (byte)ByteIndexName.VenueSize, GetVenueSizeByteDescription);
     public static DatapacketMember<float> BeatsPerMinute { get; private set; } = new("Beats per minute", (byte)ByteIndexName.BeatsPerMinute, value => $"{value}");
     public DatapacketMember<byte> CurrentSongSection { get; private set; } = new("Song Section", (byte)ByteIndexName.SongSection, GetSongSectionByteDescription);
     public DatapacketMember<byte> CurrentGuitarNotes { get; private set; } = new("Guitar notes", (byte)ByteIndexName.GuitarNotes, GetInstrumentByteDescription);
     public DatapacketMember<byte> CurrentBassNotes { get; private set; } = new("Bass notes", (byte)ByteIndexName.BassNotes, GetInstrumentByteDescription);
-    public DatapacketMember<byte> CurrentDrumNotes { get; private set; } = new("Drum notes", (byte)ByteIndexName.DrumsNotes, GetDrumsByteDescription);
+    public DatapacketMember<byte> CurrentDrumNotes { get; private set; } = new("Drum notes", (byte)ByteIndexName.DrumsNotes, GetDrumsByteDescription, value => RaisePacketEvent(OnDrum, value));
     public DatapacketMember<byte> CurrentKeysNotes { get; private set; } = new("Keys notes", (byte)ByteIndexName.KeysNotes, GetInstrumentByteDescription);
-    public DatapacketMember<float> CurrentVocalNote { get; private set; } = new("Vocal note", (byte)ByteIndexName.VocalsNote, GetVocalHarmonyByteDescription);
-    public DatapacketMember<float> CurrentHarmony0Note { get; private set; } = new("Harmony 0 note", (byte)ByteIndexName.Harmony0Note, GetVocalHarmonyByteDescription);
-    public DatapacketMember<float> CurrentHarmony1Note { get; private set; } = new("Harmony 1 note", (byte)ByteIndexName.Harmony1Note, GetVocalHarmonyByteDescription);
-    public DatapacketMember<float> CurrentHarmony2Note { get; private set; } = new("Harmony 2 note", (byte)ByteIndexName.Harmony2Note, GetVocalHarmonyByteDescription);
-    public DatapacketMember<byte> LightingCue { get; private set; } = new("Lighting cue", (byte)ByteIndexName.LightingCue, GetCueByteDescription);
-    public DatapacketMember<byte> PostProcessing { get; private set; } = new("Post processing", (byte)ByteIndexName.PostProcessing, GetPostProcessingByteDescription);
+    public DatapacketMember<float> CurrentVocalNote { get; private set; } = new("Vocal note", (byte)ByteIndexName.VocalsNote, GetVocalHarmonyByteDescription, value => RaisePacketEvent(OnVocalHarmony, value));
+    public DatapacketMember<float> CurrentHarmony0Note { get; private set; } = new("Harmony 0 note", (byte)ByteIndexName.Harmony0Note, GetVocalHarmonyByteDescription, value => RaisePacketEvent(OnVocalHarmony, value));
+    public DatapacketMember<float> CurrentHarmony1Note { get; private set; } = new("Harmony 1 note", (byte)ByteIndexName.Harmony1Note, GetVocalHarmonyByteDescription, value => RaisePacketEvent(OnVocalHarmony, value));
+    public DatapacketMember<float> CurrentHarmony2Note { get; private set; } = new("Harmony 2 note", (byte)ByteIndexName.Harmony2Note, GetVocalHarmonyByteDescription, value => RaisePacketEvent(OnVocalHarmony, value));
+    public DatapacketMember<byte> LightingCue { get; private set; } = new("Lighting cue", (byte)ByteIndexName.LightingCue, GetCueByteDescription, value => RaisePacketEvent(OnLightingCue, value));
+    public DatapacketMember<byte> PostProcessing { get; private set; } = new("Post processing", (byte)ByteIndexName.PostProcessing, GetPostProcessingByteDescription, value => RaisePacketEvent(OnPostProcessing, value));
     public DatapacketMember<bool> FogState { get; private set; } = new("Fog state", (byte)ByteIndexName.FogState, GetFogStateByteDescription);
     public DatapacketMember<ushort> FogRemainingCentiseconds { get; private set; } = new("Fog remaining", (byte)ByteIndexName.FogRemainingCentiseconds, GetFogRemainingCentisecondsDescription);
-    public DatapacketMember<byte> StrobeState { get; private set; } = new("Strobe state", (byte)ByteIndexName.StrobeState, GetStrobeByteDescription);
-    public DatapacketMember<byte> Beat { get; private set; } = new("Beat", (byte)ByteIndexName.Beat, GetBeatlineByteDescription);
-    public DatapacketMember<byte> Keyframe { get; private set; } = new("Keyframe", (byte)ByteIndexName.Keyframe, GetKeyFrameDescription);
-    public DatapacketMember<bool> BonusEffect { get; private set; } = new("Bonus effect", (byte)ByteIndexName.BonusEffect, GetBonusEffectByteDescription);
+    public DatapacketMember<byte> StrobeState { get; private set; } = new("Strobe state", (byte)ByteIndexName.StrobeState, GetStrobeByteDescription, value => RaisePacketEvent(OnStrobeState, value));
+    public DatapacketMember<byte> Beat { get; private set; } = new("Beat", (byte)ByteIndexName.Beat, GetBeatlineByteDescription, value => RaisePacketEvent(OnBeat, value));
+    public DatapacketMember<byte> Keyframe { get; private set; } = new("Keyframe", (byte)ByteIndexName.Keyframe, GetKeyFrameDescription, value => RaisePacketEvent(OnKeyFrame, value));
+    public DatapacketMember<bool> BonusEffect { get; private set; } = new("Bonus effect", (byte)ByteIndexName.BonusEffect, GetBonusEffectByteDescription, value => RaisePacketEvent(OnBonusEffect, value));
     public DatapacketMember<bool> AutoGen { get; private set; } = new("AutoGen track", (byte)ByteIndexName.AutoGen, GetAutoGenByteDescription);
-    public DatapacketMember<byte> Spotlight { get; private set; } = new("Spotlight", (byte)ByteIndexName.Spotlight, GetPerformerDescription);
+    public DatapacketMember<byte> Spotlight { get; private set; } = new("Spotlight", (byte)ByteIndexName.Spotlight, GetPerformerDescription, value => RaisePacketEvent(OnSpotlight, value));
     public DatapacketMember<byte> Singalong { get; private set; } = new("Singalong", (byte)ByteIndexName.Singalong, GetPerformerDescription);
 
     public DatapacketMember<byte> CameraCutConstraint { get; private set; } = new("Camera cut constraint",
@@ -156,10 +173,14 @@ public partial class UdpIntake : ReactiveObject
         (byte)ByteIndexName.PlayerStarPowerCount, GetPlayerStarPowerCountDescription);
 
 
-    private static UdpClient? _udpClient;
-    private static CancellationTokenSource? _cancellationTokenSource;
-    private static Task? _receiveTask;
-    private static Timer? _healthCheckTimer;
+    private UdpClient? _udpClient;
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private const int MaxPlayers = 64;
+    private long _lastInvalidLog;
+    private int _invalidSinceLastLog;
+    private CancellationTokenSource? _cancellationTokenSource;
+    private Task? _receiveTask;
+    private Timer? _healthCheckTimer;
     private const int HEALTH_CHECK_INTERVAL_MS = 1000; // Check once per second
 
     internal void SetSafetyController(LightingSafetyController safetyController)
@@ -180,94 +201,58 @@ public partial class UdpIntake : ReactiveObject
             return;
         }
 
-        if (isEnabled)
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            StatusFooter.UpdateStatus("UDP", IntegrationStatus.Connecting);
-            if (_udpClient != null)
+            if (!isEnabled)
             {
-                AppLog.Write(LogLevel.Information, "UDP", "UDP client already running.");
+                await StopUdpClientAsync().ConfigureAwait(false);
                 return;
             }
+            if (_receiveTask is { IsCompleted: false }) return;
+            await StopUdpClientAsync().ConfigureAwait(false);
+            var port = _mainViewModel.UdpListenPort;
+            var source = new CancellationTokenSource();
+            _cancellationTokenSource = source;
+            _healthCheckTimer = new Timer(HealthCheckCallback, this, HEALTH_CHECK_INTERVAL_MS, HEALTH_CHECK_INTERVAL_MS);
+            StatusFooter.UpdateStatus("UDP", IntegrationStatus.Connecting);
+            _receiveTask = Task.Run(() => ReceiveLoopAsync(port, source.Token));
+        }
+        finally { _lifecycleGate.Release(); }
+    }
 
+    private async Task ReceiveLoopAsync(int port, CancellationToken token)
+    {
+        var retry = 250;
+        while (!token.IsCancellationRequested)
+        {
             try
             {
-                AppLog.Write(LogLevel.Information, "UDP", $"Starting UDP client on port {_mainViewModel.UdpListenPort}");
-                // Share the port: YARG broadcasts, and other listeners (e.g. YASS) may already have it bound.
-                // Without ReuseAddress the bind fails whenever such a listener started first.
-                var client = new UdpClient(AddressFamily.InterNetwork);
-                try
-                {
-                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                    client.Client.Bind(new IPEndPoint(IPAddress.Any, _mainViewModel.UdpListenPort));
-                }
-                catch
-                {
-                    // Leave _udpClient null so a later start tries again.
-                    client.Dispose();
-                    throw;
-                }
-
+                using var client = new UdpClient(AddressFamily.InterNetwork);
+                client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                client.Client.ReceiveBufferSize = 65536;
+                client.Client.Bind(new IPEndPoint(IPAddress.Any, port));
                 _udpClient = client;
-                _udpClient.Client.ReceiveBufferSize = 8192; // Increase buffer size
-
-                _healthCheckTimer = new Timer(HealthCheckCallback, this, HEALTH_CHECK_INTERVAL_MS, HEALTH_CHECK_INTERVAL_MS);
+                StatusFooter.UpdateStatus("UDP", IntegrationStatus.Connecting);
+                AppLog.Write(LogLevel.Information, "UDP", $"Listening on port {port}.");
+                while (!token.IsCancellationRequested)
+                {
+                    var result = await client.ReceiveAsync(token).ConfigureAwait(false);
+                    if (TryDeserializePacket(result.Buffer)) retry = 250;
+                }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                StatusFooter.UpdateStatus("UDP", IntegrationStatus.Error,
-                    $"Could not open the YARG UDP listener on port {_mainViewModel.UdpListenPort}: {ex.GetType().Name}: {ex.Message} Check the configured port and whether another application or YALCY instance is already listening on it.");
-                return;
+                if (token.IsCancellationRequested) break;
+                _safetyController?.NotifyStreamStopped();
+                StatusFooter.UpdateStatus("UDP", IntegrationStatus.Error, $"UDP listener failed: {ex.Message}. Retrying automatically.");
+                AppLog.Write(LogLevel.Warning, "UDP", $"Listener retry in {retry} ms ({ex.GetType().Name}).");
             }
-
-            var cancellationTokenSource = new CancellationTokenSource();
-            _cancellationTokenSource = cancellationTokenSource;
-            var udpClient = _udpClient;
-
-            if (udpClient == null)
-            {
-                AppLog.Write(LogLevel.Warning, "UDP", "UDP client was not initialized.");
-                cancellationTokenSource.Dispose();
-                _cancellationTokenSource = null;
-                return;
-            }
-
-            // Startup completes once the socket is bound; receiving has its own lifetime.
-            var token = cancellationTokenSource.Token;
-            _receiveTask = Task.Run(async () =>
-            {
-                try
-                {
-                    while (!token.IsCancellationRequested)
-                    {
-                        var result = await udpClient.ReceiveAsync(token).ConfigureAwait(false);
-
-                        DeserializePacket(result.Buffer);
-                    }
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    // Normal listener shutdown.
-                }
-                catch (ObjectDisposedException)
-                {
-                    if (!token.IsCancellationRequested)
-                        StatusFooter.UpdateStatus("UDP", IntegrationStatus.Error,
-                            "The YARG UDP listening socket was closed unexpectedly. Disable and re-enable UDP input to restart the listener.");
-                }
-                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.OperationAborted)
-                {
-                    AppLog.Write(LogLevel.Information, "UDP", "UdpClient operation aborted.");
-                }
-                catch (Exception ex)
-                {
-                    StatusFooter.UpdateStatus("UDP", IntegrationStatus.Error,
-                        $"The YARG UDP listener stopped while receiving data: {ex.GetType().Name}: {ex.Message} Check network access, then disable and re-enable UDP input.");
-                }
-            }, token);
-        }
-        else
-        {
-            await StopUdpClientAsync();
+            finally { _udpClient = null; }
+            try { await Task.Delay(retry, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+            retry = Math.Min(retry * 2, 8000);
         }
     }
 
@@ -278,12 +263,21 @@ public partial class UdpIntake : ReactiveObject
 
     internal bool TryDeserializePacket(byte[] data)
     {
+        var started = Stopwatch.GetTimestamp();
         if (AppLog.DebugEnabled)
             AppLog.Write(LogLevel.Debug, "UDP", $"Received {data.AsSpan().Length} bytes from YARG input.");
         if (!TryValidatePacket(data, out var validationError))
         {
-            AppLog.Write(LogLevel.Warning, "UDP", $"Invalid UDP packet: {validationError}");
-            AppLog.Write(LogLevel.Debug, "UDP", $"Bad UDP packet details: {DescribePacket(data)}");
+            PerformanceCounters.InvalidPacket();
+            _invalidSinceLastLog++;
+            var now = Environment.TickCount64;
+            if (_lastInvalidLog == 0 || now - _lastInvalidLog >= 5000)
+            {
+                AppLog.Write(LogLevel.Warning, "UDP", $"Invalid UDP packet: {validationError} ({_invalidSinceLastLog} since last report)");
+                _lastInvalidLog = now;
+                _invalidSinceLastLog = 0;
+            }
+            if (AppLog.DebugEnabled) AppLog.Write(LogLevel.Debug, "UDP", $"Bad UDP packet details: {DescribePacket(data)}");
             return false;
         }
 
@@ -299,7 +293,8 @@ public partial class UdpIntake : ReactiveObject
                 CurrentScene.Value = reader.ReadByte(); // 7
                 Paused.Value = reader.ReadByte(); // 8
                 Venue.Value = reader.ReadByte(); // 9
-                BeatsPerMinute.Value = reader.ReadSingle(); // 10-13
+                var bpm = reader.ReadSingle(); // 10-13
+                BeatsPerMinute.Value = float.IsFinite(bpm) && bpm > 0 && bpm <= 1000 ? bpm : 0;
                 CurrentSongSection.Value = reader.ReadByte(); // 14
 
                 CurrentGuitarNotes.Value = reader.ReadByte(); // 15
@@ -360,12 +355,19 @@ public partial class UdpIntake : ReactiveObject
 
             }
 
-            PacketProcessed?.Invoke(data);
             _safetyController?.NotifyValidPacket();
+            UdpCapture.Observe(data);
+            // A broken adapter must not keep the valid-packet watchdog from being refreshed.
+            if (PacketProcessed is { } handlers)
+                foreach (Action<byte[]> handler in handlers.GetInvocationList())
+                    try { handler(data); }
+                    catch (Exception ex) { AppLog.Write(LogLevel.Error, "UDP", $"Packet consumer failed: {ex.Message}"); }
+            PerformanceCounters.ValidPacket(Stopwatch.GetTimestamp() - started);
             return true;
         }
         catch (Exception ex)
         {
+            PerformanceCounters.InvalidPacket();
             AppLog.Write(LogLevel.Error, "UDP", $"Error reading UDP data: {ex.Message}");
             AppLog.Write(LogLevel.Debug, "UDP", $"Bad UDP packet details: {DescribePacket(data)}");
             return false;
@@ -387,6 +389,11 @@ public partial class UdpIntake : ReactiveObject
         }
 
         var version = data[(int)ByteIndexName.DatagramVersion];
+        if (version < (byte)DatagramVersionByte.CameraCut || version > (byte)DatagramVersionByte.FogRemainingDuration)
+        {
+            validationError = $"unsupported YARG datagram version {version}";
+            return false;
+        }
         var fixedPacketSize = version switch
         {
             >= (byte)DatagramVersionByte.FogRemainingDuration => CURRENT_FIXED_PACKET_SIZE,
@@ -405,6 +412,11 @@ public partial class UdpIntake : ReactiveObject
         {
             var playerCountOffset = fixedPacketSize - PLAYER_STAR_POWER_COUNT_SIZE;
             var playerCount = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(playerCountOffset, PLAYER_STAR_POWER_COUNT_SIZE));
+            if (playerCount > MaxPlayers)
+            {
+                validationError = $"player count {playerCount} exceeds limit {MaxPlayers}";
+                return false;
+            }
             expectedPacketSize = GetExpectedPacketSize(playerCount, fixedPacketSize);
         }
 
@@ -525,53 +537,57 @@ public partial class UdpIntake : ReactiveObject
 
     private void UpdateEffectiveFogState(bool fogState, ushort remainingCentiseconds)
     {
-        if (!fogState)
+        lock (_fogGate)
         {
-            _rawFogState = false;
-            _fogDurationCts?.Cancel();
-            SetEffectiveFogState(false);
-            return;
+            if (!fogState)
+            {
+                _rawFogState = false;
+                CancelFogTimerLocked();
+                SetEffectiveFogState(false);
+                return;
+            }
+            // Zero is an immediate off, even if the setting is changed mid-cue.
+            if (FogDurationPercent == 0 || remainingCentiseconds == 0)
+            {
+                _rawFogState = true;
+                CancelFogTimerLocked();
+                SetEffectiveFogState(false);
+                return;
+            }
+            if (_rawFogState) return;
+            _rawFogState = true;
+            SetEffectiveFogState(true);
+            if (remainingCentiseconds == ushort.MaxValue) return;
+            CancelFogTimerLocked();
+            _fogDurationCts = new CancellationTokenSource();
+            var source = _fogDurationCts;
+            var duration = TimeSpan.FromMilliseconds(remainingCentiseconds * 10.0 * Math.Clamp(FogDurationPercent, 0, 100) / 100.0);
+            _ = TurnFogOffAfterAsync(duration, source, source.Token);
         }
-
-        if (_rawFogState)
-        {
-            return;
-        }
-
-        _rawFogState = true;
-        if (FogDurationPercent == 0 || remainingCentiseconds == 0)
-        {
-            SetEffectiveFogState(false);
-            return;
-        }
-
-        SetEffectiveFogState(true);
-        if (remainingCentiseconds == ushort.MaxValue)
-        {
-            return;
-        }
-
-        _fogDurationCts?.Cancel();
-        _fogDurationCts?.Dispose();
-        _fogDurationCts = new CancellationTokenSource();
-        var token = _fogDurationCts.Token;
-        var duration = TimeSpan.FromMilliseconds(remainingCentiseconds * 10.0 * FogDurationPercent / 100.0);
-        _ = TurnFogOffAfterAsync(duration, token);
     }
 
-    private async Task TurnFogOffAfterAsync(TimeSpan duration, CancellationToken token)
+    private void CancelFogTimerLocked()
+    {
+        _fogDurationCts?.Cancel();
+        _fogDurationCts?.Dispose();
+        _fogDurationCts = null;
+    }
+
+    private async Task TurnFogOffAfterAsync(TimeSpan duration, CancellationTokenSource source, CancellationToken token)
     {
         try
         {
             await Task.Delay(duration, token).ConfigureAwait(false);
-            if (!token.IsCancellationRequested && _rawFogState)
+            lock (_fogGate)
             {
-                SetEffectiveFogState(false);
+                if (ReferenceEquals(_fogDurationCts, source) && !token.IsCancellationRequested && _rawFogState)
+                {
+                    SetEffectiveFogState(false);
+                    CancelFogTimerLocked();
+                }
             }
         }
-        catch (OperationCanceledException)
-        {
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private void SetEffectiveFogState(bool value)
@@ -582,23 +598,24 @@ public partial class UdpIntake : ReactiveObject
         }
 
         _effectiveFogState = value;
-        OnFogState?.Invoke(value);
+        RaisePacketEvent(OnFogState, value);
     }
 
     internal void EnterSafetyBlackout()
     {
-        _fogDurationCts?.Cancel();
-        _fogDurationCts?.Dispose();
-        _fogDurationCts = null;
-        _rawFogState = false;
-        _effectiveFogState = false;
+        lock (_fogGate)
+        {
+            CancelFogTimerLocked();
+            _rawFogState = false;
+            _effectiveFogState = false;
+        }
     }
 
     internal void ReplayOutputState()
     {
-        OnLightingCue?.Invoke(LightingCue.Value);
-        OnStrobeState?.Invoke(StrobeState.Value);
-        OnFogState?.Invoke(_effectiveFogState);
+        RaisePacketEvent(OnLightingCue, LightingCue.Value);
+        RaisePacketEvent(OnStrobeState, StrobeState.Value);
+        lock (_fogGate) RaisePacketEvent(OnFogState, _effectiveFogState);
     }
 
     private void RemovePlayerStarPowerMemberFromView(IDatapacketMember member)
@@ -611,6 +628,7 @@ public partial class UdpIntake : ReactiveObject
         void Remove()
         {
             _mainViewModel.CombinedCollection.Remove(member);
+            _mainViewModel.UnregisterMemberForReordering(member);
         }
 
         if (Application.Current?.ApplicationLifetime == null)
@@ -633,8 +651,7 @@ public partial class UdpIntake : ReactiveObject
     {
         try
         {
-            if (state is UdpIntake intake && _udpClient != null &&
-                !_cancellationTokenSource?.Token.IsCancellationRequested == true)
+            if (state is UdpIntake intake && intake._cancellationTokenSource is { IsCancellationRequested: false })
             {
                 intake._safetyController?.CheckForTimeout();
             }
@@ -647,32 +664,22 @@ public partial class UdpIntake : ReactiveObject
 
     private async Task StopUdpClientAsync()
     {
-        try
+        var cancellation = _cancellationTokenSource;
+        var receiver = _receiveTask;
+        cancellation?.Cancel();
+        var timer = _healthCheckTimer;
+        _healthCheckTimer = null;
+        if (timer != null) await timer.DisposeAsync().ConfigureAwait(false);
+        if (receiver != null)
         {
-            _safetyController?.NotifyStreamStopped();
-            var receiver = _receiveTask;
-            var cancellation = _cancellationTokenSource;
-            cancellation?.Cancel();
-            _healthCheckTimer?.Dispose();
-            _healthCheckTimer = null;
-            _udpClient?.Close();
-            _udpClient?.Dispose();
-            _udpClient = null;
-            if (receiver != null)
-            {
-                try { await receiver.ConfigureAwait(false); }
-                catch (OperationCanceledException) { }
-            }
-            cancellation?.Dispose();
-            _cancellationTokenSource = null;
-            _receiveTask = null;
-            StatusFooter.UpdateStatus("UDP", IntegrationStatus.Off);
-            //        ClearByteIndexes();
+            try { await receiver.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
         }
-        catch (Exception ex)
-        {
-            StatusFooter.UpdateStatus("UDP", IntegrationStatus.Error,
-                $"Could not shut down the YARG UDP listener cleanly: {ex.GetType().Name}: {ex.Message}");
-        }
+        _safetyController?.NotifyStreamStopped();
+        cancellation?.Dispose();
+        _cancellationTokenSource = null;
+        _receiveTask = null;
+        _udpClient = null;
+        StatusFooter.UpdateStatus("UDP", IntegrationStatus.Off);
     }
 }

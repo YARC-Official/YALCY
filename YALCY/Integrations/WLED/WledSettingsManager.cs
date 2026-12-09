@@ -3,6 +3,7 @@ using System.IO;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using YALCY.ViewModels;
+using YALCY.Diagnostics;
 
 namespace YALCY.Integrations.WLED;
 
@@ -109,31 +110,29 @@ public static class WledSettingsManager
     {
         Directory.CreateDirectory(SettingsDirectory);
         var current = Capture(mainViewModel);
-        File.WriteAllText(SettingsFilePath, JsonConvert.SerializeObject(current, Formatting.Indented));
+        AtomicSettingsFile.Write(SettingsFilePath, current);
         Current = current;
     }
 
     public static void Load()
     {
-        if (File.Exists(SettingsFilePath))
+        foreach (var candidate in new[] { SettingsFilePath, SettingsFilePath + ".bak" })
         {
+            if (!File.Exists(candidate)) continue;
             try
             {
-                var content = File.ReadAllText(SettingsFilePath);
-                var loaded = JsonConvert.DeserializeObject<WledSetting>(content);
-                if (loaded != null)
-                {
-                    Sanitize(loaded);
-                    Current = loaded;
-                    return;
-                }
+                var loaded = AtomicSettingsFile.Read<WledSetting>(candidate);
+                Sanitize(loaded);
+                Current = loaded;
+                if (candidate != SettingsFilePath) AppLog.Write(LogLevel.Warning, "WLED", "Recovered WLED settings from backup.");
+                return;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
             {
-                Console.WriteLine($"Error loading WledSettings.json: {ex.Message}");
+                AppLog.Write(LogLevel.Warning, "WLED", $"Could not load WLED settings ({ex.GetType().Name}).");
             }
         }
-        else
+        if (!File.Exists(SettingsFilePath) && !File.Exists(SettingsFilePath + ".bak"))
         {
             // Backwards-compatibility fallback: migrate from Settings.json if present
             var legacySettingsPath = Path.Combine(SettingsDirectory, "Settings.json");
@@ -193,7 +192,7 @@ public static class WledSettingsManager
             {
                 Directory.CreateDirectory(SettingsDirectory);
             }
-            File.WriteAllText(SettingsFilePath, JsonConvert.SerializeObject(Current, Formatting.Indented));
+            AtomicSettingsFile.Write(SettingsFilePath, Current);
         }
         catch { }
     }

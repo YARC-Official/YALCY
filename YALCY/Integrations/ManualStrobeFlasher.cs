@@ -28,11 +28,10 @@ public sealed class ManualStrobeFlasher : IDisposable
         }
 
         var intervalMs = CalculateIntervalMs(speed, bpm);
-        Stop();
-
         var cancellationTokenSource = new CancellationTokenSource();
         lock (_lock)
         {
+            _cancellationTokenSource?.Cancel();
             _cancellationTokenSource = cancellationTokenSource;
         }
 
@@ -46,9 +45,8 @@ public sealed class ManualStrobeFlasher : IDisposable
         {
             cancellationTokenSource = _cancellationTokenSource;
             _cancellationTokenSource = null;
+            cancellationTokenSource?.Cancel();
         }
-
-        cancellationTokenSource?.Cancel();
 
         if (setFlashState != null)
         {
@@ -81,12 +79,12 @@ public sealed class ManualStrobeFlasher : IDisposable
             _ => 16
         };
 
-        if (bpm <= 0)
+        if (!float.IsFinite(bpm) || bpm <= 0)
         {
             return 100;
         }
 
-        return Math.Max(15, (int)(60000.0 / bpm * 4 / noteValue));
+        return (int)Math.Clamp(60000.0 / bpm * 4 / noteValue, 15, 60000);
     }
 
     private async Task RunFlashLoopAsync(
@@ -100,11 +98,12 @@ public sealed class ManualStrobeFlasher : IDisposable
         {
             while (!token.IsCancellationRequested)
             {
-                await setFlashState(true, token);
-                await Task.Delay(intervalMs, token);
+                if (LightingOutput.IsOutputSuppressed) break;
+                await setFlashState(true, token).ConfigureAwait(false);
+                await Task.Delay(intervalMs, token).ConfigureAwait(false);
 
-                await setFlashState(false, token);
-                await Task.Delay(intervalMs, token);
+                await setFlashState(false, token).ConfigureAwait(false);
+                await Task.Delay(intervalMs, token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

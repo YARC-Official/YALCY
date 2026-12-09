@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YALCY", "YALCY\YALCY.csproj
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YALCY.CLI", "YALCY.CLI\YALCY.CLI.csproj", "{B2C3D4E5-F678-9012-BCDE-F23456789012}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "YALCY.RegressionTests", "YALCY.RegressionTests\YALCY.RegressionTests.csproj", "{32B5196B-48A0-4D9A-9729-2C29BB77F229}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -21,5 +23,9 @@ Global
 		{B2C3D4E5-F678-9012-BCDE-F23456789012}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{B2C3D4E5-F678-9012-BCDE-F23456789012}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{B2C3D4E5-F678-9012-BCDE-F23456789012}.Release|Any CPU.Build.0 = Release|Any CPU
+		{32B5196B-48A0-4D9A-9729-2C29BB77F229}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{32B5196B-48A0-4D9A-9729-2C29BB77F229}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{32B5196B-48A0-4D9A-9729-2C29BB77F229}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{32B5196B-48A0-4D9A-9729-2C29BB77F229}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

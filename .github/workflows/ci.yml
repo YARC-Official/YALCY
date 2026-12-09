@@ -1,0 +1,23 @@
+name: Build and regression tests
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - run: dotnet build YALCY.sln -c Release
+      - run: dotnet run --project YALCY.RegressionTests/YALCY.RegressionTests.csproj -c Release
+      - run: dotnet list YALCY.sln package --vulnerable --include-transitive

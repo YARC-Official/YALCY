@@ -18,6 +18,9 @@ public class UsbDeviceMonitor
     private DeviceList _list = DeviceList.Local; //complete device list
 
     private static readonly object DeviceStateLock = new();
+    private static readonly object HidIoLock = new();
+    private static readonly Dictionary<string, HidStream> HidStreams = new();
+    private static readonly Dictionary<string, long> HidRetryAfter = new();
     private readonly SemaphoreSlim _updateSemaphore = new(1, 1);
     private CancellationTokenSource? _updateCts;
     private EventHandler<DeviceListChangedEventArgs>? _changedHandler;
@@ -37,7 +40,7 @@ public class UsbDeviceMonitor
     public static Action<SerialDevice> SerialDeviceAdded;
 
     private MainWindowViewModel? _mainViewModel;
-    private bool _isRunning;
+    private volatile bool _isRunning;
 
     public void StartUsbDeviceMonitor(MainWindowViewModel? viewModel = null)
     {
@@ -82,6 +85,12 @@ public class UsbDeviceMonitor
 
         _updateCts?.Cancel();
         _updateCts?.Dispose();
+        lock (HidIoLock)
+        {
+            foreach (var stream in HidStreams.Values) try { stream.Dispose(); } catch { }
+            HidStreams.Clear();
+            HidRetryAfter.Clear();
+        }
     }
 
     private void OnDeviceListChanged()
@@ -142,6 +151,7 @@ public class UsbDeviceMonitor
 
             lock (DeviceStateLock)
             {
+                if (token.IsCancellationRequested || !_isRunning) return;
                 _previousHidDevices = newHidDevices;
                 _previousSerialDevices = newSerialDevices;
                 _previousBLEDevices = newBleDevices;
@@ -150,6 +160,14 @@ public class UsbDeviceMonitor
                 _connectedBLEDevices = newBleDevices;
             }
 
+            lock (HidIoLock)
+            {
+                foreach (var device in removedHidDevices)
+                {
+                    if (HidStreams.Remove(device.DevicePath, out var stream)) try { stream.Dispose(); } catch { }
+                    HidRetryAfter.Remove(device.DevicePath);
+                }
+            }
 #if WINDOWS
             UpdateConnectedXInputStageKits();
 #endif
@@ -246,18 +264,26 @@ public class UsbDeviceMonitor
             report[2] = parameter;
             report[3] = (byte)commandId;
 
-            try
+            lock (HidIoLock)
             {
-                using var stream = device.Open();
-                stream.Write(report);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Write(LogLevel.Error, "StageKit", $"Failed to send HID report: {ex.Message}");
-                lock (DeviceStateLock)
+                var path = device.DevicePath;
+                if (commandId != LightingCommand.DisableAll && HidRetryAfter.TryGetValue(path, out var retry) && Environment.TickCount64 < retry) continue;
+                try
                 {
-                    _connectedHidDevices.RemoveAll(connected => connected.DevicePath == device.DevicePath);
-                    DeviceRemoved?.Invoke(device);
+                    if (!HidStreams.TryGetValue(path, out var stream))
+                    {
+                        stream = device.Open();
+                        HidStreams[path] = stream;
+                        stream.WriteTimeout = 500;
+                    }
+                    stream.Write(report);
+                    HidRetryAfter.Remove(path);
+                }
+                catch (Exception ex)
+                {
+                    if (HidStreams.Remove(path, out var failedStream)) try { failedStream.Dispose(); } catch { }
+                    HidRetryAfter[path] = Environment.TickCount64 + 1000;
+                    AppLog.Write(LogLevel.Error, "StageKit", $"HID report failed; will retry: {ex.Message}");
                 }
             }
         }

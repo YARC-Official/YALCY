@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>Exe</OutputType>
+        <Version>1.3.0-preview.1</Version>
         <TargetFramework>net9.0</TargetFramework>
         <AssemblyName>YALCY-cli</AssemblyName>
         <Nullable>enable</Nullable>

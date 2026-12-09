@@ -6,3 +6,5 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("YALCY.SettingsTests")]
 [assembly: InternalsVisibleTo("YALCY.LifxTests")]
 [assembly: InternalsVisibleTo("YALCY.RoomLightTests")]
+
+[assembly: InternalsVisibleTo("YALCY.RegressionTests")]

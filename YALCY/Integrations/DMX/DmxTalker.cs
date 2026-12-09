@@ -305,7 +305,7 @@ public class DmxTalker
 
             lock (_sendLock)
             {
-                for (int i = 0; i < 8; i++)
+                for (int i = 0; i < 8 && i < group.Channel.Length; i++)
                 {
                     int ch = group.Channel[i];
                     if (ch > 0)
@@ -418,7 +418,7 @@ public class DmxTalker
 
     private byte StrobeDmxFromBpm(float bpm, int speed) {
         var f = bpm * speed / 60.0;
-        if (f <= 0) return 0;
+        if (!double.IsFinite(f) || f <= 0) return 0;
         if (f > 25.0) f = 25.0;
         var dmx = (byte)Math.Round((f / 25.0) * 255.0);
         return dmx;

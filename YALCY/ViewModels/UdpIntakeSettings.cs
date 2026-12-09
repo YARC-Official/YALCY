@@ -152,6 +152,8 @@ public partial class MainWindowViewModel
         }
     }
 
+    public void UnregisterMemberForReordering(UdpIntake.IDatapacketMember member) => _originalMembersOrder.Remove(member);
+
     public void ReorderCombinedCollection()
     {
         if (CombinedCollection == null) return;

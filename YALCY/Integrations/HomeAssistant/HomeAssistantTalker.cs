@@ -23,93 +23,100 @@ public sealed class HomeAssistantTalker : IDisposable
     private readonly object _stateLock = new();
     private readonly StageSlotState[] _slotStates = Enumerable.Range(0, 8).Select(_ => new StageSlotState()).ToArray();
     private readonly SlotOutput?[] _lastSlotOutputs = new SlotOutput?[8];
-    private readonly SemaphoreSlim _sendSemaphore = new(1, 1);
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim _wake = new(0, 1);
+    private Task? _worker;
+    private CancellationTokenSource? _activeRequest;
+    private long _assignmentRevision;
+    private bool _desiredStrobeOn;
+    private bool _hasDesiredState;
 
     private MainWindowViewModel? _mainViewModel;
     private HttpClient? _client;
     private CancellationTokenSource? _cancellationTokenSource;
     private Dictionary<int, List<string>> _slotAssignments = new();
     private List<string> _strobeAssignments = new();
-    private bool _isEnabled;
+    private volatile bool _isEnabled;
     private bool _isSubscribedToStageKit;
-    private bool _lastStrobeOn;
+    private bool? _lastStrobeOn;
     private readonly ManualStrobeFlasher _manualStrobeFlasher = new(ex => AppLog.Write(LogLevel.Error, "HomeAssistant", $"Home Assistant manual strobe error: {ex.Message}"));
 
     public async Task EnableHomeAssistant(bool isEnabled, MainWindowViewModel? viewModel = null)
     {
-        if (viewModel != null)
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            _mainViewModel = viewModel;
-        }
-
-        if (isEnabled)
-        {
-            if (_mainViewModel == null)
+            if (viewModel != null) _mainViewModel = viewModel;
+            if (!isEnabled)
             {
-                AppLog.Write(LogLevel.Warning, "HomeAssistant", "HomeAssistantTalker: No ViewModel provided and none cached.");
+                await StopCoreAsync().ConfigureAwait(false);
+                StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Off);
+                _mainViewModel?.SetHomeAssistantStatus("Home Assistant status: Disabled.", string.Empty);
                 return;
             }
-
+            if (_mainViewModel == null || _isEnabled) return;
             StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Connecting);
             _mainViewModel.SetHomeAssistantStatus("Home Assistant status: Connecting...", string.Empty);
-
             try
             {
-                _client?.Dispose();
                 _client = CreateClient(_mainViewModel.HomeAssistantUrl, _mainViewModel.HomeAssistantAccessToken);
-                _cancellationTokenSource?.Cancel();
-                _cancellationTokenSource?.Dispose();
                 _cancellationTokenSource = new CancellationTokenSource();
-
-                await TestConnectionAsync(_client, _cancellationTokenSource.Token);
-
+                await TestConnectionAsync(_client, _cancellationTokenSource.Token).ConfigureAwait(false);
                 RebuildAssignments();
-                SubscribeToStageKit();
+                lock (_stateLock) _hasDesiredState = LightingOutput.IsOutputSuppressed;
                 _isEnabled = true;
-
+                SubscribeToStageKit();
+                var token = _cancellationTokenSource.Token;
+                _worker = Task.Run(() => OutputLoopAsync(token));
+                if (LightingOutput.IsOutputSuppressed) SignalOutput();
                 var assignmentCount = _slotAssignments.Values.Sum(items => items.Count) + _strobeAssignments.Count;
-                _mainViewModel.SetHomeAssistantStatus(
-                    $"Home Assistant status: Connected. {assignmentCount} assigned light(s).",
-                    "Only assigned Home Assistant light entities will receive YALCY commands.");
+                _mainViewModel.SetHomeAssistantStatus($"Home Assistant status: Connected. {assignmentCount} assigned light(s).", "Only assigned Home Assistant light entities will receive YALCY commands.");
                 StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Connected);
             }
             catch (Exception ex)
             {
-                _isEnabled = false;
-                UnsubscribeFromStageKit();
-                _client?.Dispose();
-                _client = null;
-
+                await StopCoreAsync().ConfigureAwait(false);
                 _mainViewModel.SetHomeAssistantStatus("Home Assistant status: Connection failed.", $"Error: {ex.Message}");
-                StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Error,
-                    $"Could not initialize the Home Assistant connection: {ex.GetType().Name}: {ex.Message} Check the configured server URL, network access, and access token.");
+                StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Error, $"Could not initialize Home Assistant: {ex.Message}");
             }
-
-            return;
         }
+        finally { _lifecycleGate.Release(); }
+    }
 
+    private async Task StopCoreAsync()
+    {
+        var wasEnabled = _isEnabled;
         _isEnabled = false;
         UnsubscribeFromStageKit();
-        _manualStrobeFlasher.Stop(SendManualStrobeFlashStateAsync);
+        _manualStrobeFlasher.Stop();
         _cancellationTokenSource?.Cancel();
+        if (_worker != null)
+        {
+            try { await _worker.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            _worker = null;
+        }
+        if (wasEnabled && _client != null)
+        {
+            // One best-effort all-off call, not eight queued requests.
+            string[] entities;
+            lock (_stateLock) entities = _slotAssignments.Values.SelectMany(x => x).Concat(_strobeAssignments).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await PostLightServiceAsync("turn_off", entities, null, timeout.Token).ConfigureAwait(false); }
+            catch (Exception ex) { AppLog.Write(LogLevel.Warning, "HomeAssistant", $"Final blackout could not be confirmed: {ex.Message}"); }
+        }
         _cancellationTokenSource?.Dispose();
         _cancellationTokenSource = null;
         _client?.Dispose();
         _client = null;
-
         lock (_stateLock)
         {
-            foreach (var state in _slotStates)
-            {
-                state.Clear();
-            }
-
+            foreach (var state in _slotStates) state.Clear();
             Array.Clear(_lastSlotOutputs, 0, _lastSlotOutputs.Length);
-            _lastStrobeOn = false;
+            _lastStrobeOn = null;
+            _desiredStrobeOn = false;
+            _hasDesiredState = false;
         }
-
-        StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Off);
-        _mainViewModel?.SetHomeAssistantStatus("Home Assistant status: Disabled.", string.Empty);
     }
 
     public async Task DiscoverLightsAsync(MainWindowViewModel? viewModel = null)
@@ -179,15 +186,7 @@ public sealed class HomeAssistantTalker : IDisposable
             return;
         }
 
-        QueueSendWork(async token =>
-        {
-            for (var i = 0; i < 8; i++)
-            {
-                await SendSlotStateAsync(i, token);
-            }
-
-            await SendStrobeStateAsync(_lastStrobeOn, token, force: true);
-        });
+        SignalOutput();
     }
 
     private void SubscribeToStageKit()
@@ -219,6 +218,8 @@ public sealed class HomeAssistantTalker : IDisposable
             return;
         }
 
+        if (commandId is LightingCommand.FogOn or LightingCommand.FogOff) return;
+        lock (_stateLock) _hasDesiredState = true;
         switch (commandId)
         {
             case LightingCommand.BlueLeds:
@@ -238,40 +239,33 @@ public sealed class HomeAssistantTalker : IDisposable
                 break;
 
             case LightingCommand.DisableAll:
-                ClearAllSlots();
-                QueueSendWork(async token =>
+                _manualStrobeFlasher.Stop();
+                lock (_stateLock)
                 {
-                    for (var i = 0; i < 8; i++)
-                    {
-                        await SendSlotStateAsync(i, token);
-                    }
-
-                    _manualStrobeFlasher.Stop(SendManualStrobeFlashStateAsync);
-                    await SendStrobeStateAsync(false, token);
-                });
+                    foreach (var state in _slotStates) state.Clear();
+                    _desiredStrobeOn = false;
+                    // Cancel a slow request so emergency off can be sent next.
+                    _activeRequest?.Cancel();
+                    Array.Clear(_lastSlotOutputs, 0, _lastSlotOutputs.Length);
+                    _lastStrobeOn = null;
+                }
+                SignalOutput();
                 break;
-
             case LightingCommand.StrobeSlow:
             case LightingCommand.StrobeMedium:
             case LightingCommand.StrobeFast:
             case LightingCommand.StrobeFastest:
                 if (_mainViewModel?.HomeAssistantStrobeMode == StrobeOutputModes.ManualFlash)
-                {
-                    _manualStrobeFlasher.Start(
-                        commandId,
-                        UdpIntake.BeatsPerMinute.Value,
-                        SendManualStrobeFlashStateAsync);
-                }
+                    _manualStrobeFlasher.Start(commandId, UdpIntake.BeatsPerMinute.Value, SetManualStrobeStateAsync);
                 else
                 {
-                    _manualStrobeFlasher.Stop(SendManualStrobeFlashStateAsync);
-                    QueueSendWork(token => SendStrobeStateAsync(true, token));
+                    _manualStrobeFlasher.Stop();
+                    SetDesiredStrobe(true);
                 }
                 break;
-
             case LightingCommand.StrobeOff:
-                _manualStrobeFlasher.Stop(SendManualStrobeFlashStateAsync);
-                QueueSendWork(token => SendStrobeStateAsync(false, token));
+                _manualStrobeFlasher.Stop();
+                SetDesiredStrobe(false);
                 break;
         }
     }
@@ -279,151 +273,121 @@ public sealed class HomeAssistantTalker : IDisposable
     private void UpdateColorBank(byte activeSlotsMask, Action<StageSlotState, bool> update)
     {
         lock (_stateLock)
-        {
             for (var i = 0; i < _slotStates.Length; i++)
-            {
                 update(_slotStates[i], (activeSlotsMask & (1 << i)) != 0);
-            }
-        }
-
-        QueueSendWork(async token =>
-        {
-            for (var i = 0; i < 8; i++)
-            {
-                await SendSlotStateAsync(i, token);
-            }
-        });
+        SignalOutput();
     }
 
-    private void ClearAllSlots()
+    private void SignalOutput()
+    {
+        try { _wake.Release(); }
+        catch (SemaphoreFullException) { } // At most one pending wake; state is coalesced.
+    }
+
+    private void SetDesiredStrobe(bool on)
+    {
+        lock (_stateLock) _desiredStrobeOn = on && !LightingOutput.IsOutputSuppressed;
+        SignalOutput();
+    }
+
+    private Task SetManualStrobeStateAsync(bool on, CancellationToken token)
     {
         lock (_stateLock)
         {
-            foreach (var state in _slotStates)
-            {
-                state.Clear();
-            }
+            if (token.IsCancellationRequested || !_isEnabled) return Task.CompletedTask;
+            _desiredStrobeOn = on && !LightingOutput.IsOutputSuppressed;
         }
+        SignalOutput();
+        return Task.CompletedTask;
     }
 
-    private void QueueSendWork(Func<CancellationToken, Task> work)
+    private async Task OutputLoopAsync(CancellationToken token)
     {
-        var cancellationTokenSource = _cancellationTokenSource;
-        if (cancellationTokenSource == null)
+        var failed = false;
+        try
         {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
+            while (!token.IsCancellationRequested)
             {
-                await _sendSemaphore.WaitAsync(cancellationTokenSource.Token);
+                await _wake.WaitAsync(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+                lock (_stateLock) if (!_hasDesiredState) continue;
                 try
                 {
-                    await work(cancellationTokenSource.Token);
+                    // Always check the strobe before color banks; recheck between requests.
+                    await SendStrobeStateAsync(token).ConfigureAwait(false);
+                    for (var i = 0; i < _slotStates.Length; i++)
+                    {
+                        await SendStrobeStateAsync(token).ConfigureAwait(false);
+                        await SendSlotStateAsync(i, token).ConfigureAwait(false);
+                    }
+                    if (failed) StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Connected);
+                    failed = false;
                 }
-                finally
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (OperationCanceledException) when (LightingOutput.IsOutputSuppressed) { SignalOutput(); }
+                catch (Exception ex)
                 {
-                    _sendSemaphore.Release();
+                    if (!failed) StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Error, $"Lighting request failed: {ex.Message}. Retrying latest state.");
+                    failed = true;
+                    await Task.Delay(250, token).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException)
-            {
-                // Disabled while a queued Home Assistant command was waiting.
-            }
-            catch (Exception ex)
-            {
-                if (_mainViewModel != null)
-                {
-                    _mainViewModel.SetHomeAssistantStatus("Home Assistant status: Error while sending cue data.", $"Error: {ex.Message}");
-                }
-
-                if (_isEnabled)
-                {
-                    StatusFooter.UpdateStatus("HomeAssistant", IntegrationStatus.Error,
-                        $"Could not send a lighting cue to Home Assistant: {ex.GetType().Name}: {ex.Message} Check server connectivity and the assigned light entities.");
-                }
-            }
-        }, cancellationTokenSource.Token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
-    private async Task SendSlotStateAsync(int slotIndex, CancellationToken cancellationToken)
+    private async Task SendSlotStateAsync(int slotIndex, CancellationToken token)
     {
-        if (!_slotAssignments.TryGetValue(slotIndex, out var entityIds) || entityIds.Count == 0)
-        {
-            return;
-        }
-
         SlotOutput output;
+        List<string> entityIds;
+        long revision;
         lock (_stateLock)
         {
-            output = SlotOutput.FromState(_slotStates[slotIndex]);
-            if (_lastSlotOutputs[slotIndex] == output)
-            {
-                return;
-            }
-
-            _lastSlotOutputs[slotIndex] = output;
+            if (!_slotAssignments.TryGetValue(slotIndex, out var assigned) || assigned.Count == 0) return;
+            entityIds = assigned;
+            revision = _assignmentRevision;
+            output = LightingOutput.IsOutputSuppressed ? default : SlotOutput.FromState(_slotStates[slotIndex]);
+            if (_lastSlotOutputs[slotIndex] == output) return;
         }
-
-        if (output.IsOn)
+        try
         {
-            await PostLightServiceAsync("turn_on", entityIds, output, cancellationToken);
+            await SendBoundedAsync(output.IsOn ? "turn_on" : "turn_off", entityIds, output.IsOn ? output : null, token).ConfigureAwait(false);
+            lock (_stateLock) if (revision == _assignmentRevision) _lastSlotOutputs[slotIndex] = output;
         }
-        else
-        {
-            await PostLightServiceAsync("turn_off", entityIds, null, cancellationToken);
-        }
+        catch { lock (_stateLock) _lastSlotOutputs[slotIndex] = null; throw; }
     }
 
-    private async Task SendStrobeStateAsync(bool isOn, CancellationToken cancellationToken, bool force = false)
+    private async Task SendStrobeStateAsync(CancellationToken token)
     {
-        if (LightingOutput.IsOutputSuppressed)
-        {
-            isOn = false;
-        }
-
-        if (_strobeAssignments.Count == 0)
-        {
-            return;
-        }
-
+        List<string> entities;
+        bool on;
+        long revision;
         lock (_stateLock)
         {
-            if (!force && _lastStrobeOn == isOn)
-            {
-                return;
-            }
-
-            _lastStrobeOn = isOn;
+            if (_strobeAssignments.Count == 0) return;
+            entities = _strobeAssignments;
+            on = _desiredStrobeOn && !LightingOutput.IsOutputSuppressed;
+            revision = _assignmentRevision;
+            if (_lastStrobeOn == on) return;
         }
-
-        if (isOn)
+        try
         {
-            await PostLightServiceAsync("turn_on", _strobeAssignments, SlotOutput.White, cancellationToken);
+            await SendBoundedAsync(on ? "turn_on" : "turn_off", entities, on ? SlotOutput.White : null, token).ConfigureAwait(false);
+            lock (_stateLock) if (revision == _assignmentRevision) _lastStrobeOn = on;
         }
-        else
-        {
-            await PostLightServiceAsync("turn_off", _strobeAssignments, null, cancellationToken);
-        }
+        catch { lock (_stateLock) _lastStrobeOn = null; throw; }
     }
 
-    private async Task SendManualStrobeFlashStateAsync(bool isOn, CancellationToken cancellationToken)
+    private async Task SendBoundedAsync(string service, IReadOnlyList<string> entities, SlotOutput? output, CancellationToken token)
     {
-        if (_strobeAssignments.Count == 0)
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
+        request.CancelAfter(TimeSpan.FromSeconds(2));
+        lock (_stateLock)
         {
-            return;
+            if (service == "turn_on" && LightingOutput.IsOutputSuppressed) throw new OperationCanceledException();
+            _activeRequest = request;
         }
-
-        if (isOn)
-        {
-            await PostLightServiceAsync("turn_on", _strobeAssignments, SlotOutput.White, cancellationToken);
-        }
-        else
-        {
-            await PostLightServiceAsync("turn_off", _strobeAssignments, null, cancellationToken);
-        }
+        try { await PostLightServiceAsync(service, entities, output, request.Token).ConfigureAwait(false); }
+        finally { lock (_stateLock) if (ReferenceEquals(_activeRequest, request)) _activeRequest = null; }
     }
 
     private async Task PostLightServiceAsync(
@@ -497,6 +461,8 @@ public sealed class HomeAssistantTalker : IDisposable
         {
             _slotAssignments = slotAssignments;
             _strobeAssignments = strobeAssignments;
+            _assignmentRevision++;
+            _lastStrobeOn = null;
             Array.Clear(_lastSlotOutputs, 0, _lastSlotOutputs.Length);
         }
     }
@@ -600,11 +566,7 @@ public sealed class HomeAssistantTalker : IDisposable
 
     public void Dispose()
     {
-        UnsubscribeFromStageKit();
-        _cancellationTokenSource?.Cancel();
-        _cancellationTokenSource?.Dispose();
-        _client?.Dispose();
-        _sendSemaphore.Dispose();
+        EnableHomeAssistant(false).GetAwaiter().GetResult();
     }
 
     private sealed class StageSlotState

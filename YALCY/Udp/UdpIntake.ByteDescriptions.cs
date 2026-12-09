@@ -174,7 +174,7 @@ public partial class UdpIntake
             _ => "Unknown"
 
         };
-        OnVocalHarmony?.Invoke(byteValue);
+
         return vocalHarmonyDescription;
     }
     public static string GetPauseByteDescription(byte byteValue)
@@ -186,7 +186,7 @@ public partial class UdpIntake
             2 => "Paused",
             _ => "Unknown"
         };
-        OnPause?.Invoke(byteValue);
+
         return pauseDescription;
     }
 
@@ -221,7 +221,6 @@ public partial class UdpIntake
             false => "Off",
             true => "On",
         };
-        OnFogState?.Invoke(byteValue);
         return fogStateDescription;
     }
 
@@ -249,7 +248,7 @@ public partial class UdpIntake
         {
             result = DrumNotesByte.None.ToString();
         }
-        OnDrum?.Invoke(byteValue);
+
         return result;
     }
 
@@ -280,7 +279,8 @@ public partial class UdpIntake
     {
         return byteValue switch
         {
-            (int)DatagramVersionByte.PlayerStarPower => "Current Version",
+            (int)DatagramVersionByte.FogRemainingDuration => "Current Version",
+            (int)DatagramVersionByte.PlayerStarPower => "Version 4",
             (int)DatagramVersionByte.CameraCut => "Legacy Version",
             _ => "Unknown"
         };
@@ -323,8 +323,6 @@ public partial class UdpIntake
             _ => "Unknown"
         };
 
-        OnBeat?.Invoke(byteValue);
-
         return beatlineDescription;
     }
 
@@ -339,7 +337,6 @@ public partial class UdpIntake
             _ => ""
         };
 
-        OnKeyFrame?.Invoke(byteValue);
         return keyFrameDescription;
     }
 
@@ -355,7 +352,7 @@ public partial class UdpIntake
 
             _ => "Unknown"
         };
-        OnStrobeState?.Invoke(byteValue);
+
         return strobeDescription;
     }
 
@@ -376,7 +373,7 @@ public partial class UdpIntake
     public static string GetCueByteDescription(byte byteValue)
     {
             int intValue = byteValue; // Cast byte to int
-            OnLightingCue?.Invoke(byteValue);
+
             return Enum.IsDefined(typeof(CueByte), intValue) ? ((CueByte)intValue).ToString() : "Unknown";
     }
 
@@ -399,7 +396,7 @@ public partial class UdpIntake
         {
             result = PerformerByte.None.ToString();
         }
-        OnSpotlight?.Invoke(byteValue);
+
         return result;
     }
 
@@ -415,7 +412,7 @@ public partial class UdpIntake
     public static string GetPostProcessingByteDescription(byte byteValue)
     {
         int intValue = byteValue; // Cast byte to int
-        OnPostProcessing?.Invoke(byteValue);
+
         return Enum.IsDefined(typeof(PostProcessingByte), intValue) ? ((PostProcessingByte)intValue).ToString() : "Unknown";
     }
 
@@ -426,7 +423,7 @@ public partial class UdpIntake
             false => "Off",
             true => "Triggered!",
         };
-        OnBonusEffect?.Invoke(byteValue);
+
         return bonusEffectDescription;
     }
 

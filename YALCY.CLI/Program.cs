@@ -13,6 +13,21 @@ class Program
 
     static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "--replay", StringComparison.OrdinalIgnoreCase))
+        {
+            if (args.Length < 2 || args.Length > 3 || (args.Length == 3 && (!int.TryParse(args[2], out var parsedPort) || parsedPort is < 1 or > 65535)))
+            {
+                Console.Error.WriteLine("Usage: YALCY-cli --replay <capture.yargcapture> [port]");
+                return 2;
+            }
+            var port = args.Length == 3 ? int.Parse(args[2]) : 36107;
+            Console.WriteLine($"Replaying to 127.0.0.1:{port}. The receiving instance may activate physical lights, strobes or fog; disconnect those devices when testing.");
+            using var cancellation = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+            try { Console.WriteLine($"Replayed {await YALCY.Diagnostics.UdpCapture.ReplayAsync(args[1], port, cancellation.Token)} packets."); return 0; }
+            catch (OperationCanceledException) { return 130; }
+            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+        }
         YALCY.Diagnostics.AppLog.EchoToConsole = true;
         YALCY.Diagnostics.AppLog.Initialize();
         Console.WriteLine($"YALCY CLI v{GetVersion()}");

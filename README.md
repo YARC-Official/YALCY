@@ -24,6 +24,7 @@ YALCY currently supports:
 | **Govee LAN** | Local UDP (whole-device RGB) | ![In Testing][testing] |
 | **WiZ** | Local UDP (RGB bulbs) | ![In Testing][testing] |
 | **Nanoleaf** | Local Panels OpenAPI (whole-controller color) | ![In Testing][testing] |
+| **Home Assistant** | Local REST light services | ![In Testing][testing] |
 | **OpenRGB** | Network Client (SDK) | ![Working][working] |
 | **RB3E** (Lighting DATA) | UDP Stream (Partial) | ![Working][working] |
 | **Serial** | USB-UART / COM | ![Working][working] |
@@ -47,7 +48,14 @@ Rock on!
 ## 🔨 Building
 
 Git clone the repo.
-Build in IDE of choice.
+Build in IDE of choice (.NET 9 SDK for this preview).
+
+```sh
+dotnet build YALCY.sln -c Release
+dotnet run --project YALCY.RegressionTests/YALCY.RegressionTests.csproj -c Release
+```
+
+The YARG UDP tab now includes capture and performance tools. See [local preview notes](docs/LOCAL-UPDATE.md) for changes, testing instructions, and outstanding work.
 
 ## 🛡️ License
 

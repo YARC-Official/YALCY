@@ -384,14 +384,15 @@ public partial class MainWindowViewModel : ViewModelBase, INotifyPropertyChanged
 
     private async Task ShutdownCoreAsync()
     {
+        // Suppress output immediately, including while initialization is still running.
+        await StopSafely("Blackout", () => SafetyController.SetManualBlackout(true));
         // Finish pending connection attempts before disconnecting, so startup cannot reopen an output.
         await StopSafelyAsync("Initialization", () => InitializationTask);
-
-        // Stop new input and blackout while all outputs are still connected.
-        await StopSafely("Blackout", () => SafetyController.SetManualBlackout(true));
         await StopSafelyAsync("UDP", () => UdpIntake.EnableUdpIntake(false, this));
         await StopSafely("Lighting", () => LightingEngine.Dispose());
+        await StopSafelyAsync("UDP capture", async () => { if (UdpCapture.IsRecording) await UdpCapture.StopAsync(); });
         await StopSafely("Settings", () => SettingsManager.SaveSettings(this));
+        await StopSafelyAsync("StageKit", () => StageKitTalker.StopAsync());
         await StopSafely("USB monitor", () => UsbDeviceMonitor.StopUsbDeviceMonitor());
 
         // A failed save or disconnected device must not prevent the remaining outputs from stopping.
@@ -400,7 +401,6 @@ public partial class MainWindowViewModel : ViewModelBase, INotifyPropertyChanged
         await StopSafelyAsync("DMX", () => DmxTalker.EnableDmxTalkerAsync(false, this));
         await StopSafelyAsync("Art-Net", () => ArtNetTalker.EnableDmxTalkerAsync(false, this));
         await StopSafely("Serial", () => SerialTalker.EnableSerialTalker(false, this));
-        await StopSafely("StageKit", () => StageKitTalker.EnableStageKitTalker(false));
         await StopSafelyAsync("Hue", () => HueTalker.EnableHue(false, HueBridgeIp, this));
         await StopSafelyAsync("LIFX", () => LifxTalker.EnableLifxLan(false, this));
         await StopSafelyAsync("Home Assistant", () => HomeAssistantTalker.EnableHomeAssistant(false, this));

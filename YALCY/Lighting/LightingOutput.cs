@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Diagnostics;
 using YALCY.Diagnostics;
 
 namespace YALCY.Lighting;
@@ -8,32 +9,43 @@ namespace YALCY.Lighting;
 public static class LightingOutput
 {
     private static int _outputSuppressed;
+    private static readonly object DispatchGate = new();
+    private static long _cueGeneration;
+    internal static long CueGeneration => Interlocked.Read(ref _cueGeneration);
+    internal static void InvalidateCue() { lock (DispatchGate) Interlocked.Increment(ref _cueGeneration); }
     public static event Action<LightingCommand, byte>? CommandReceived;
     internal static bool IsOutputSuppressed => Volatile.Read(ref _outputSuppressed) != 0;
 
     public static void Publish(LightingCommand commandId, byte parameter)
     {
-        if (IsOutputSuppressed)
+        lock (DispatchGate)
         {
-            return;
+            if (!IsOutputSuppressed) DispatchReport(commandId, parameter);
         }
+    }
 
-        DispatchReport(commandId, parameter);
+    internal static void PublishForCue(LightingCommand commandId, byte parameter, long generation, CancellationToken token)
+    {
+        lock (DispatchGate)
+        {
+            if (!IsOutputSuppressed && generation == _cueGeneration && !token.IsCancellationRequested)
+                DispatchReport(commandId, parameter);
+        }
     }
 
     internal static void EnterSafetyBlackout()
     {
-        if (Interlocked.Exchange(ref _outputSuppressed, 1) != 0)
+        lock (DispatchGate)
         {
-            return;
+            if (Interlocked.Exchange(ref _outputSuppressed, 1) != 0) return;
+            Interlocked.Increment(ref _cueGeneration);
+            DispatchReport(LightingCommand.DisableAll, 0);
         }
-
-        DispatchReport(LightingCommand.DisableAll, 0);
     }
 
     internal static void ExitSafetyBlackout()
     {
-        Interlocked.Exchange(ref _outputSuppressed, 0);
+        lock (DispatchGate) Interlocked.Exchange(ref _outputSuppressed, 0);
     }
 
     public static void Preview(LightingCommand commandId, byte parameter)
@@ -44,6 +56,7 @@ public static class LightingOutput
 
     private static void DispatchReport(LightingCommand commandId, byte parameter)
     {
+        var started = Stopwatch.GetTimestamp();
         var subscribers = CommandReceived?.GetInvocationList();
         if (subscribers != null)
         {
@@ -59,6 +72,6 @@ public static class LightingOutput
                 }
             }
         }
-
+        PerformanceCounters.Command(Stopwatch.GetTimestamp() - started);
     }
 }
